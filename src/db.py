@@ -3,11 +3,47 @@ Database operations module for Phase 1.
 Handles SQLite database creation and operations for the search index.
 """
 
+import re
 import sqlite3
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 import threading
+
+
+def _auth_code(name: str, literal: int) -> int:
+    """Authorizer action code, read from the sqlite3 module when it exposes
+    the constant (3.12+), otherwise the stable C value from sqlite3.h."""
+    value = getattr(sqlite3, name, literal)
+    return int(getattr(value, 'value', value))
+
+
+# Write / schema-change authorizer action codes. A WITH-prefixed DML statement
+# fires at least one of these while SQLite plans it, which is what lets the
+# per-call authorizer in read_query() refuse writes that a prefix check misses.
+# Read-side codes (READ 20, SELECT 21, PRAGMA 19, FUNCTION 31, RECURSIVE 33 —
+# FTS5 MATCH/bm25 fire them, and FTS also probes shadow tables via READ) are
+# deliberately NOT denied here: denying them would break every FTS5 read.
+_DENY_ACTIONS = frozenset(_auth_code(name, code) for name, code in (
+    ('SQLITE_CREATE_INDEX', 1), ('SQLITE_CREATE_TABLE', 2),
+    ('SQLITE_CREATE_TEMP_INDEX', 3), ('SQLITE_CREATE_TEMP_TABLE', 4),
+    ('SQLITE_CREATE_TEMP_TRIGGER', 5), ('SQLITE_CREATE_TEMP_VIEW', 6),
+    ('SQLITE_CREATE_TRIGGER', 7), ('SQLITE_CREATE_VIEW', 8),
+    ('SQLITE_DELETE', 9), ('SQLITE_DROP_INDEX', 10), ('SQLITE_DROP_TABLE', 11),
+    ('SQLITE_DROP_TEMP_INDEX', 12), ('SQLITE_DROP_TEMP_TABLE', 13),
+    ('SQLITE_DROP_TEMP_TRIGGER', 14), ('SQLITE_DROP_TEMP_VIEW', 15),
+    ('SQLITE_DROP_TRIGGER', 16), ('SQLITE_DROP_VIEW', 17),
+    ('SQLITE_INSERT', 18), ('SQLITE_UPDATE', 23), ('SQLITE_ALTER_TABLE', 26),
+    ('SQLITE_ATTACH', 24), ('SQLITE_DETACH', 25),
+    ('SQLITE_CREATE_VTABLE', 29), ('SQLITE_DROP_VTABLE', 30),
+))
+_SQLITE_DENY = 1  # authorizer result that aborts the statement ("not authorized")
+
+# Fallback word gate for Pythons without Connection.set_authorizer (< 3.12),
+# used when the statement passed the SELECT/WITH prefix check: refuses writes.
+_WRITE_WORDS = re.compile(
+    r'\b(?:INSERT|UPDATE|DELETE|REPLACE|DROP|CREATE|ALTER|ATTACH|DETACH)\b',
+    re.IGNORECASE)
 
 
 class SearchDatabase:
@@ -32,7 +68,14 @@ class SearchDatabase:
 
         Prefer this over `_get_connection()` when a caller only needs to read:
         the connection is shared with the indexing writers, so this keeps raw
-        connection handling in one place and refuses anything but reads.
+        connection handling in one place and refuses anything but reads. The
+        prefix check alone is not the decision-maker — SQLite lets `WITH`
+        stand in front of DELETE/UPDATE/INSERT (CTE-wrapped DML), which would
+        slip past a startswith guard and write durably. While the statement
+        runs, a connection authorizer denies write/DDL action codes, so such
+        statements raise instead of committing. It is installed per call and
+        cleared in `finally`: leaving it installed would break the next
+        indexing write on this shared thread-local connection.
         """
         stmt = sql.lstrip()
         if not stmt.upper().startswith(("SELECT", "WITH")):
@@ -40,8 +83,24 @@ class SearchDatabase:
                              f"got: {stmt[:40]!r}")
         conn = self._get_connection()
         cursor = conn.cursor()
-        cursor.execute(sql, params)
-        return [dict(row) for row in cursor.fetchall()]
+        if not hasattr(conn, 'set_authorizer'):  # Python < 3.12 has no authorizer
+            if _WRITE_WORDS.search(' ' + stmt):
+                raise ValueError('read_query only accepts read-only statements, '
+                                 f'got: {stmt[:40]!r}')
+            cursor.execute(sql, params)
+            return [dict(row) for row in cursor.fetchall()]
+
+        def _authorizer(action, arg1, arg2, database, trigger):
+            if getattr(action, 'value', action) in _DENY_ACTIONS:
+                return _SQLITE_DENY
+            return 0  # read-side codes (READ/SELECT/PRAGMA/FUNCTION/...) pass
+
+        try:
+            conn.set_authorizer(_authorizer)
+            cursor.execute(sql, params)
+            return [dict(row) for row in cursor.fetchall()]
+        finally:
+            conn.set_authorizer(None)  # re-arm writers on the shared connection
 
     _fts_migration_lock = threading.Lock()
 

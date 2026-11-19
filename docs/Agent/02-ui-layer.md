@@ -64,7 +64,8 @@ Phase labels 🚶 Walking / 🔐 Hashing / 📚 Indexing; status running/PAUSED/
 disabled rules per status; unconditional `time.sleep(0.4); st.rerun()` → ~2.5 reruns/s poll.
 
 ### Scan completion (L485–516)
-Guarded by ad-hoc attribute `controller._handled` (L487). Writes
+Guarded by the one-shot `controller.claim_finished()` (L485) — consumed once per
+finished scan, re-armed by `start()`. Writes
 `session_state['scan_results'] = pd.DataFrame(controller.results)`, `scan_root`,
 `index_stats`; calls `_clear_duplicate_keepers()`. Success line reports files,
 indexed count, content-extracted count, unchanged-skipped; `content_skipped` and
@@ -275,7 +276,9 @@ drill_<field>_<value>, save_name, save_query, sched_<id>, run_<id>, del_<id>, hi
 - Field Extractions L171: field name, optional sourcetype filter, regex needing one
   capture group; `store.add_field` + `_apply`.
 - Regex tester `_test_regex` L226: validates (empty / `re.error` / <1 group), then
-  **private API** `db._get_connection()` — `SELECT f.name, c.full_content FROM files f
+  the **public read-only helper** `db.read_query()` (installs a per-call SQLite
+  authorizer that denies write/DDL action codes, so `WITH`-prefixed DML cannot
+  run through it) — `SELECT f.name, c.full_content FROM files f
   JOIN content c ON c.file_id = f.id LIMIT 2000`, first match per row, hits capped 15,
   each `{file, value=m.group(1), context=±30 chars}`; results via `ingest_test_hits`.
 - `IngestionError` anywhere → `_err` writes `❌ {e}` to `ingest_msg` + rerun.

@@ -11,8 +11,12 @@ Covers the behaviours that were broken (or unguarded) before the fixes:
   6. duplicate_mover_targets refuses to move every copy when the kept copy is
      unknown (the old duplicate tool treated "no selection" as "move all").
   7. get_all_files_meta returns listing columns without the content blob.
+  8. read_query refuses every write, including WITH-prefixed DML (the QA
+     finding: the WITH prefix slipped past the startswith guard and the
+     DELETE/UPDATE/INSERT ran and committed).
 """
 
+import sqlite3
 import sys
 import tempfile
 import zipfile
@@ -31,6 +35,92 @@ def check(name, condition, detail=''):
     print(f"{'ok  ' if condition else 'FAIL'} {name}{'' if condition else '  <- ' + detail}")
     if not condition:
         FAILURES.append(name)
+
+
+def check_read_only(tmp):
+    """8. read_query is a real read boundary (the F15 QA finding).
+
+    A WITH-prefixed DELETE/UPDATE/INSERT used to pass the prefix guard, run,
+    and commit through the shared thread-local connection. Now a per-call
+    SQLite authorizer refuses write/DDL action codes instead, and the
+    shared connection must stay writable for the next indexing write on
+    the same thread (insert_file/delete_file share it).
+    """
+    ro_path = str(tmp / 'ro.db')
+    ro = SearchDatabase(ro_path)
+    ro.read_query('SELECT 1')  # opens the thread-local conn; builds the schema
+    seed = sqlite3.connect(ro_path)
+    seed.execute(
+        "INSERT INTO files (name, full_path, size_bytes, size_human, md5, sha256,"
+        " extension, file_type, file_category)"
+        " VALUES ('keep.txt', '/t/keep.txt', 4, '4 B', 'm', 's', '.txt', 'Text', 'text')")
+    seed.commit()
+    seed.close()
+
+    def left_behind():
+        conn = sqlite3.connect(ro_path)
+        try:
+            return conn.execute('SELECT COUNT(*), GROUP_CONCAT(name) FROM files').fetchone()
+        finally:
+            conn.close()
+
+    def refuses(label, sql):
+        try:
+            rows = ro.read_query(sql)
+        except (ValueError, sqlite3.Error):
+            return True
+        check(label, False, f'read_query ran it and returned {rows!r}')
+        return False
+
+    if refuses('WITH DELETE raises', 'WITH d AS (SELECT 1) DELETE FROM files'):
+        check('WITH DELETE keeps the row', left_behind() == (1, 'keep.txt'),
+              repr(left_behind()))
+    if refuses('WITH UPDATE raises',
+               "WITH d AS (SELECT 1) UPDATE files SET name = 'pwned' WHERE id = 1"):
+        check('WITH UPDATE keeps the name', left_behind() == (1, 'keep.txt'),
+              repr(left_behind()))
+    if refuses('WITH INSERT raises',
+               "WITH d AS (SELECT 'new.txt' AS n, '/t/new.txt' AS p)"
+               " INSERT INTO files (name, full_path, size_bytes, size_human, md5,"
+               " sha256, extension, file_type, file_category)"
+               " SELECT n, p, 4, '4 B', 'm', 's', '.txt', 'Text', 'text' FROM d"):
+        check('WITH INSERT keeps the count at one', left_behind()[0] == 1,
+              repr(left_behind()))
+    for sql in ('DELETE FROM files',
+                "UPDATE files SET name = 'pwned' WHERE id = 1",
+                'INSERT INTO files (name, full_path, size_bytes, size_human, md5, sha256,'
+                ' extension, file_type, file_category)'
+                " VALUES ('x.txt', '/t/x.txt', 1, '1 B', 'm', 's', '.txt', 'Text', 'text')",
+                'DROP TABLE content'):
+        refuses('plain write raises: ' + sql[:20], sql)
+    check('plain writes keep the row', left_behind() == (1, 'keep.txt'),
+          repr(left_behind()))
+
+    got = ro.read_query('SELECT name FROM files WHERE name = ?', ('keep.txt',))
+    check('dict rows on select', got == [{'name': 'keep.txt'}], repr(got))
+    # the one production caller (_test_regex in ingestion_page) reads this shape:
+    # the FTS5 join must keep working with the authorizer installed.
+    check('FTS join readable through the authorizer',
+          isinstance(ro.read_query('SELECT f.name, c.full_content FROM files f'
+                                   ' JOIN content c ON c.file_id = f.id LIMIT 2000'), list))
+    check('WITH ... SELECT read still works',
+          ro.read_query('WITH s AS (SELECT name FROM files) SELECT name FROM s')
+          == [{'name': 'keep.txt'}],
+          'read-only CTEs must not be collateral damage of the DML refusal')
+
+    # and the authorizer must not stay installed for the next writer on the
+    # same thread-local connection (writers share it with readers):
+    conn = ro._get_connection()
+    try:
+        conn.execute("INSERT INTO files (name, full_path, size_bytes, size_human, md5,"
+                     " sha256, extension, file_type, file_category)"
+                     " VALUES ('writer.txt', '/t/w.txt', 1, '1 B', 'm', 's', '.txt',"
+                     " 'Text', 'text')")
+        conn.rollback()
+        check('shared conn writable again after read_query', True)
+    except Exception as exc:
+        check('shared conn writable again after read_query', False, repr(exc))
+    ro.close()
 
 
 def main():
@@ -155,6 +245,9 @@ def main():
     check('listing query omits content_preview',
           metas and 'content_preview' not in metas[0] and 'full_path' in metas[0],
           repr(sorted(metas[0])) if metas else 'no rows')
+
+    # --- 8. read_query refuses WITH-prefixed writes (QA) -----------------------
+    check_read_only(tmp)
 
     db4.close()
     db.close()
