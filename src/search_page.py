@@ -671,7 +671,7 @@ def render_search_tab(db, search_engine, store: SavedSearchStore):
                 recent = search_engine.get_search_history().get_recent(10)
                 for item in recent:
                     st.button(f"{item.get('query', '')} "
-                              f"({item.get('results_count', '?')})",
+                              f"({item.get('result_count', '?')})",
                               key=f"hist_{item.get('id', item.get('query'))}",
                               on_click=_load_saved, args=(item['query'], 'Any time'))
             except Exception as e:

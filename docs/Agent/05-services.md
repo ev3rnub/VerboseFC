@@ -219,5 +219,8 @@ Docstring L1–6: `VisualEnhancements` removed 11/05.
   `reindex_all` commits every 500 rows to avoid holding the write lock.
 - `SearchDatabase.clear_all()` does **not** clear `watch_alerts`, `saved_searches`,
   `scheduled_runs`, or `ingest_*`.
-- Reserved-but-unused tables (`index_state`, `index_versions`, `search_cache`) are
-  still created, still listed by `db_stats.row_counts`, and still emptied by `clear_all`.
+- `index_state`, `index_versions` and `search_cache` are **retired**: never
+  written, no longer created, and dropped from older index files by a schema
+  migration (gone from `db_stats.row_counts` and from `clear_all` too).
+  `row_counts` enumerates `sqlite_master` dynamically, so the Database tab
+  renders the same way for old and new index files either way.

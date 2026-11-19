@@ -18,11 +18,15 @@ Covers the behaviours that were broken (or unguarded) before the fixes:
  10. HTML/XML dispatch through BeautifulSoup before the plain-text path (F3):
      script/style/attribute noise is stripped when bs4 is installed, and
      malformed or bs4-less environments fall back to raw text without raising.
+ 11. The retired Phase-3 schema (search_cache/index_state/index_versions and the
+     search_history.category column) is dropped/renamed when an old index file
+     is opened, and db_stats still renders on old and new files alike (F7).
 """
 
 import csv
 import io
 import json
+import sqlite3
 import sys
 import tempfile
 import zipfile
@@ -37,6 +41,8 @@ except ImportError:
 from content_extractor import (ARCHIVE_MEMBER_READ_BYTES, MAX_ARCHIVE_ENTRIES,
                                MAX_CONTENT_CHARS, ContentExtractor)
 from db import SearchDatabase
+from db_stats import collect_db_stats
+from enhanced_features import SearchHistory
 from file_actions import duplicate_mover_targets
 from indexer import FileIndexer
 
@@ -281,6 +287,100 @@ def main():
 
     db4.close()
     db.close()
+
+    # --- 11. legacy schema migrated down to the retired shape (F7) -------------
+    legacy2_path = str(tmp / 'legacy2.db')
+    db8 = SearchDatabase(legacy2_path)
+    doc8 = tmp / 'legacy2_note.txt'
+    doc8.write_text('archaeopteryx reserved table marker', encoding='utf-8')
+    db8.insert_file({
+        'name': doc8.name, 'full_path': str(doc8), 'size_bytes': doc8.stat().st_size,
+        'size_human': '1 KB', 'md5': 'x', 'sha256': 'y', 'extension': '.txt',
+        'file_type': 'Text', 'file_category': 'text', 'created_at': '0', 'modified_at': '0',
+        'accessed_at': '0', 'created_at_epoch': 0, 'modified_at_epoch': 0, 'accessed_at_epoch': 0,
+        'content': 'archaeopteryx reserved table marker',
+        'content_preview': 'archaeopteryx reserved…', 'content_available': 1})
+    # Rewrite the file into the pre-F7 shape: seeded reserved tables and a
+    # search_history whose 'category' column holds the query kind.
+    conn8 = db8._get_connection()
+    conn8.executescript('''
+        DROP TABLE search_history;
+        CREATE TABLE search_history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            query TEXT NOT NULL,
+            timestamp TEXT NOT NULL,
+            result_count INTEGER DEFAULT 0,
+            category TEXT,
+            query_hash TEXT UNIQUE
+        );
+        CREATE TABLE index_state (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            file_path TEXT UNIQUE NOT NULL,
+            file_hash TEXT NOT NULL,
+            last_indexed TEXT NOT NULL,
+            indexed_version INTEGER DEFAULT 1
+        );
+        CREATE INDEX idx_state_hash ON index_state(file_hash);
+        CREATE TABLE index_versions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            version INTEGER NOT NULL,
+            created_at TEXT NOT NULL,
+            file_count INTEGER NOT NULL
+        );
+        CREATE TABLE search_cache (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            query_hash TEXT NOT NULL,
+            query_type TEXT NOT NULL,
+            results_json TEXT NOT NULL,
+            total_count INTEGER NOT NULL,
+            cached_at TEXT NOT NULL,
+            expires_at TEXT NOT NULL
+        );
+        CREATE INDEX idx_cache_hash ON search_cache(query_hash);
+        CREATE INDEX idx_cache_expires ON search_cache(expires_at);
+        INSERT INTO search_cache (query_hash, query_type, results_json, total_count,
+                                 cached_at, expires_at)
+        VALUES ('h0', 'fts', '[]', 0, '2026-01-01T00:00:00', '2026-01-02T00:00:00');
+        INSERT INTO search_history (query, timestamp, result_count, category, query_hash)
+        VALUES ('legacyquery', '2026-01-01T00:00:00', 3, 'fts', 'h1');
+    ''')
+    conn8.commit()
+    db8.close()
+
+    db8 = SearchDatabase(legacy2_path)          # reopen: migration must clean up
+    conn8 = db8._get_connection()
+    gone = [r[0] for r in conn8.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' "
+        "AND name IN ('index_state','index_versions','search_cache')").fetchall()]
+    check('reserved tables dropped on open', not gone, repr(gone))
+    cols8 = [c[1] for c in conn8.execute('PRAGMA table_info(search_history)').fetchall()]
+    check('search_history category renamed',
+          'query_type' in cols8 and 'category' not in cols8, repr(cols8))
+    hist8 = SearchHistory(db8)
+    kept8 = hist8.get_recent(10)
+    check('legacy history row survives rename',
+          len(kept8) == 1 and kept8[0]['query_type'] == 'fts', repr(kept8))
+    hist8.add('newquery', 2)
+    check('history add works on renamed column', len(hist8.get_recent(10)) == 2)
+    _r, total8 = db8.search_files('archaeopteryx')
+    check('search still works on migrated file', total8 == 1, f'{total8} rows')
+    try:
+        db8.clear_all()                         # used to clear the dropped tables
+        cleared8 = True
+    except sqlite3.Error:
+        cleared8 = False
+    check('clear_all skips dropped tables', cleared8)
+    db8.close()
+
+    # The Database tab (collect_db_stats) must cope with old and new index files.
+    stats_migrated = collect_db_stats(legacy2_path)
+    check('db_stats renders migrated legacy file',
+          stats_migrated and 'search_cache' not in stats_migrated['row_counts']
+          and stats_migrated['integrity'] == 'ok', repr(stats_migrated.get('row_counts')))
+    stats_new = collect_db_stats(str(tmp / 'cap.db'))
+    check('db_stats renders new-schema file',
+          stats_new and 'search_cache' not in stats_new['row_counts']
+          and stats_new['integrity'] == 'ok', repr(stats_new.get('row_counts')))
 
     print()
     if FAILURES:

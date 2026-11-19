@@ -98,7 +98,7 @@ the indexer phase (stored per row). The single *walk* is the optimization —
 
 | Owner | Objects |
 |---|---|
-| `db.py` | `files`, FTS5 `content`, `tags`, `search_history`, reserved `index_state/index_versions/search_cache`, `search_suggestions`, `watch_alerts` + indexes; FTS `file_id UNINDEXED` migration |
+| `db.py` | `files`, FTS5 `content`, `tags`, `search_history` (`query_type` column), `search_suggestions`, `watch_alerts` + indexes; migrations: FTS `file_id UNINDEXED` rebuild, drop retired `index_state/index_versions/search_cache`, `category`→`query_type` rename |
 | `ingestion.py` | `ALTER TABLE files ADD COLUMN index_name/sourcetype/extracted_json`, `ingest_indexes`, `ingest_sourcetypes`, `ingest_fields`, `idx_files_index/styp` |
 | `saved_searches.py` | `saved_searches`, `scheduled_runs` |
 | `enhanced_features.py` | re-declares `search_history` (identical to `db.py`) |
