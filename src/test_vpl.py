@@ -144,7 +144,62 @@ def main():
     assert roots.get('/r/reports') == 2, roots
     print("18. index list ok")
 
-    # 19. tag round-trip (F11) — CRUD, tag: filter, stats by tags, facets
+    # --- F13: bucket / timechart / tail / top ---------------------------------
+    # Every F13 section below is READ-ONLY over the pristine 5-file fixture, so
+    # they run BEFORE the sections that add rows (quote.txt, the dedupe copies),
+    # whose count-sensitive assertions were written against the pristine set.
+
+    # 19. bucket <span>: fixed-width bucketing on hand-computed ladder bounds
+    r = run('search quarterly | bucket 1d')
+    got = dict(zip(r.df['bucket'], r.df['count']))
+    want = {int((NOW - 86400 * 2) // 86400) * 86400: 1,   # q1.pdf @ NOW-2d
+            int((NOW - 86400 * 40) // 86400) * 86400: 1}  # q2.pdf @ NOW-40d
+    assert got == want, got
+    assert list(r.df.columns) == ['bucket', 'count'] and r.total == 2
+
+    # 20. timechart: auto ladder width (40d span / 1d <= 40 buckets → width 1d),
+    # default limit + shape; `by` adds a series column (long-form chart data)
+    r = run('timechart count')
+    assert sum(r.df['count']) == 5, r.df
+    assert all(b % 86400 == 0 for b in r.df['bucket']), r.df  # hand-picked auto width
+    assert r.total == len(r.df)  # report rows counted, default limit (500) not hit
+    b1 = run('bucket 1d')  # explicit 1d == auto width on this fixture
+    assert dict(zip(b1.df['bucket'], b1.df['count'])) == \
+        dict(zip(r.df['bucket'], r.df['count'])), 'timechart != bucket 1d'
+    r = run('timechart count by ext')
+    assert list(r.df.columns) == ['bucket', 'series', 'count'] and sum(r.df['count']) == 5
+    r = run('search quarterly | timechart count by ext')  # scoped to the 2 quarterly pdfs
+    assert sum(r.df['count']) == 2 and set(r.df['series']) == {'.pdf'}, r.df
+    print("19. bucket + timechart ok")
+
+    # 21. tail N = last N of the ordered set (file rows)
+    r = run('search quarterly | sort -size | tail 1')
+    assert names(r) == ['q2.pdf'] and r.total == 2, (names(r), r.total)  # smallest of 2
+    r = run('where ext==pdf | sort size | tail 1')
+    assert names(r) == ['q1.pdf'], names(r)  # size ASC → last = biggest
+    r = run('search quarterly | tail 5')
+    assert names(r) == ['q1.pdf', 'q2.pdf'] and r.total == 2  # total < n → everything
+    print("20. tail ok")
+
+    # 22. top N [field] = alias for sort -<field> | head N; composes with search/where/stats
+    assert names(run('search quarterly | top 1')) == ['q1.pdf']  # biggest (sort -size)
+    assert names(run('search quarterly | top 1')) == \
+        names(run('search quarterly | sort -size | head 1'))  # alias ≡ explicit pair
+    assert names(run('search quarterly | top 1 name')) == ['q2.pdf']  # name DESC
+    r = run('search quarterly | where size>3mb | top 1')
+    assert names(r) == ['q1.pdf'], names(r)  # only q1 (5 MB) survives the >3mb filter
+    print("21. top alias ok")
+
+    # 23. window stages slice a REPORT's rows too (stats output is ordered by its
+    # aggregate; head/tail take its first/last N groups — never silently ignored)
+    r = run('stats sum(size) as total by ext | tail 1')
+    assert list(r.df['ext']) == ['.txt'], r.df  # total DESC: .log, .pdf, .png, .txt
+    r = run('stats sum(size) as total by ext | head 1')
+    assert list(r.df['ext']) == ['.log'], r.df
+    print("22. report + window slicing ok")
+
+    # 23. tag round-trip (F11) — CRUD, tag: filter, stats by tags, facets.
+    # Also pristine-fixture-sensitive: the coverage-% assertion counts fixture rows.
     assert db.add_tag(1, 'work') and db.add_tag(4, 'work') and db.add_tag(3, 'inbox')
     assert not db.add_tag(1, 'work')      # UNIQUE(file_id, tag): re-add is a no-op
     assert not db.add_tag(999, 'ghost')   # FK: a tag can never orphan onto nothing
@@ -276,13 +331,23 @@ def main():
         ('dedupe rapid', 'bad dedupe mode'),
         ('sort -tags', 'tags not sortable'),
         ('stats sum(tags)', 'tags not numeric'),
+        ('bucket week', 'bad bucket span'),
+        ('timechart sum(size) by ext', 'timechart takes count only'),
+        ('stats count by ext | timechart count',
+         'stats + timechart must not half-apply'),
+        ('timechart count | stats count by ext',
+         'two report stages in any order'),
+        ('search quarterly | head 5 | tail 2', 'head and tail do not combine'),
+        ('tail 5', 'tail without a source stage'),
+        ('search quarterly | stats count by ext | top 1',
+         'sort (via top) cannot follow a report stage'),
     ]:
         try:
             run(bad)
             raise AssertionError(f"'{bad}' should have raised ({why})")
         except VplError:
             pass
-    print("11. error handling ok")
+    print("23. error handling ok")
 
     print("ALL VPL TESTS PASSED")
 

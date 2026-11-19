@@ -3,22 +3,32 @@
 Files: `src/vpl_parser.py`, `src/search_engine.py`, `src/duplicates.py`.
 `dedupe`/`duplicates` group through `src/duplicates.py` (`find_duplicate_groups`)
 — the same function the Duplicates tab calls (one query path; see 04 §1).
+The time-bucket helpers (`_pick_bucket_width` / `_auto_bucket_width` over the
+`_TIMELINE_LADDER` ladder) are shared by `vpl_timeline` and the `bucket` /
+`timechart` stages (one SQL shape, three entry points).
 
 ## 1. `vpl_parser.py` — the VPL pipeline language
 
 The Search tab routes **every** query through this module (`search_page._to_pipeline`
 prefixes bare keywords with `search `). Grammar overview: stages separated by `|`,
 first stage must be a primary command (`search`, `where`, `stats`, `sourcetypes`,
-`fieldsummary`, `dedupe`, `index …`, or a config command). `tag:"x"` / `tag:x` pairs are
-scrubbed out of any search stage by `_extract_tag_filters` (quote-aware) and
-re-entered as tag filters, so the query bar accepts `tag:urgent coffee`.
+`fieldsummary`, `dedupe`, `bucket`, `timechart`, `index …`, or a config
+command). `tag:"x"` / `tag:x` pairs are scrubbed out of any search stage by
+`_extract_tag_filters` (quote-aware) and re-entered as tag filters, so the
+query bar accepts `tag:urgent coffee`. Window stages `head N` / `tail N` slice
+the ordered result (tail = LAST n rows); `top N [field]` is pure sugar — the
+parser expands it to `sort -<field> | head N` (default field `size`; unknown
+fields raise, so `top 5 name` works, `top 5 color` does not). Composition
+guards live in `parse_vpl`: two report stages, two window stages, or `sort`/
+`top` after a report stage raise `VplError` instead of silently half-applying
+(a lone `head`/`tail` after a report DOES slice its rows).
 
 ### Errors
-`VplError(ValueError)` L38 — raised for *every* parse/translation failure with a
+`VplError(ValueError)` L46 — raised for *every* parse/translation failure with a
 human-readable message (the UI shows `VPL: <msg>`). Also wraps ingestion errors
-(`_run_config` L697).
+(`_run_config` L781).
 
-### Field map — `COLS` L84–100
+### Field map — `COLS` L92–108
 VPL name → `(sql column, value type)`:
 
 | VPL field | SQL column | type |
@@ -35,11 +45,11 @@ VPL name → `(sql column, value type)`:
 | `tag` / `tags` | tg.tag | **tag** (`where tag==x` → `EXISTS` subquery (alias `tgf`); `stats … by tags` + the sidebar facet switch `FROM` to `JOIN tags tg`; not sortable, not aggregable) |
 | aliases | `date`/`time` → modified_at_epoch; `file`/`filename` → name | |
 
-Literal/unit regexes: `SIZE_RE` L102 (`500kb`, `1mb`, `2gb`, …), `TIME_RE` L103
-(`s|m|h|d|w`), `DATE_RE` L104 (`YYYY-MM-DD`), multipliers `UNIT` L105 / `TUNIT` L106.
-`DEFAULT_LIMIT = 1000` L108.
+Literal/unit regexes: `SIZE_RE` L110 (`500kb`, `1mb`, `2gb`, …), `TIME_RE` L111
+(`s|m|h|d|w`, also `bucket <span>`), `DATE_RE` L112 (`YYYY-MM-DD`), multipliers
+`UNIT` L113 / `TUNIT` L114. `DEFAULT_LIMIT = 1000` L116.
 
-### Dynamic fields — `_Ctx` L47 / `_build_ctx(db, query)` L61
+### Dynamic fields — `_Ctx` L55 / `_build_ctx(db, query)` L69
 Per-query context adds `index → index_name` and `sourcetype → sourcetype`, then each
 extraction rule from `IngestionStore.extracted_field_names()` registered as an
 inlined expression `json_extract(extracted_json, '$.<name>')` (`add_json` L55 — the
@@ -49,16 +59,20 @@ stored under `kv:<name>`; the parser keeps the `kv:` key only when the stripped 
 already collides, skips if the final key exists anyway. So `where kv:size==…` works
 while a shadowing bare name does not.
 
-### Stage objects L113–163
-`SearchStage(match)` 113 · `WhereStage(sql, params)` 117 · `SortStage(order)` 121 ·
-`HeadStage(n)` 125 · `FieldsStage(cols)` 129 · `StatsStage(select, group)` 133 ·
-`SourcetypesStage(limit)` 137 · `FieldSummaryStage(limit)` 141 · `DedupeStage(fast, limit)` 150 ·
-`IndexesStage` 145 ·
-`IndexAddStage(name, path_prefix, exts)` 148 · `IndexRmStage(name)` 152 ·
-`SourcetypeAddStage(name, exts, path_contains, content_regex)` 156 ·
-`ExtractAddStage(name, regex, sourcetype)` 161.
-`_CONFIG_STAGES = (IndexAdd, IndexRm, SourcetypeAdd, ExtractAdd)` L526 — mutate
-ingestion config at execute time.
+### Stage objects
+`SearchStage` · `WhereStage` · `SortStage` · `HeadStage` / `TailStage` (window
+slice, last n rows for tail — a pipeline may hold only one window stage, and it
+also slices a report's rows) · `FieldsStage` · `StatsStage` · `BucketStage`
+(fixed time-bucket report) · `TimechartStage` (auto-width time-bucket report;
+`width=None` → ladder pick, `group` = `by` series) · `SourcetypesStage` ·
+`FieldSummaryStage` · `DedupeStage` (`fast` mode + limit; see `duplicates.py`
+below) · `IndexesStage` · `IndexAddStage` / `IndexRmStage` / `SourcetypeAddStage`
+/ `SourcetypeRmStage` / `ExtractAddStage` / `ExtractRmStage` (config).
+`_STAGE_PARSERS` maps command word → parser fn (`top` → `[SortStage, HeadStage]`,
+everything else one stage).
+`_CONFIG_STAGES = (IndexAdd, IndexRm, SourcetypeAdd, ExtractAdd)` — mutate
+ingestion config at execute time. `_REPORT_STAGES` — summarizing commands,
+at most ONE per pipeline.
 
 ### Pipe splitting — `_split_pipes` L168
 Char scan with a single quote state; `'` or `"` opens, the same *unescaped* char
@@ -149,20 +163,24 @@ content MATCH ? AND <wheres>` (FTS expr is `params[0]`); without: `FROM files f 
 `vpl_count(db, stages)` L624 · `vpl_field_counts(db, stages, field, limit=12)` L632
 (`GROUP BY <col> ORDER BY n DESC`, unknown field → VplError).
 
-**Timeline:** `_TIMELINE_LADDER` L645 = 1m,5m,15m,1h,3h,6h,1d,3d,7d,30d.
-`vpl_timeline(db, stages, max_buckets=40)` L648: MIN/MAX of modified; bucket width =
-first ladder value with `span/width ≤ 40` (else 30d); then
-`SELECT (CAST(modified_at_epoch/? AS INTEGER)*?) AS b, COUNT(*) GROUP BY b` →
-`[(bucket_epoch, count)]`.
+**Timeline:** `_TIMELINE_LADDER` = 1m,5m,15m,1h,3h,6h,1d,3d,7d,30d — shared by
+`vpl_timeline` and the `bucket`/`timechart` stages. Width pick `_pick_bucket_width`:
+first ladder value with `span/width ≤ max_buckets` (else 30d); `_auto_bucket_width`
+probes MIN/MAX modified on the matched set (empty → no buckets). SQL shape:
+`SELECT (CAST(modified_at_epoch/? AS INTEGER)*?) AS _bucket, COUNT(*) GROUP BY
+_bucket` (`timechart … by <f>` adds `f AS _series` and groups on it).
 
 **Reports:**
 - `_run_index_list(db)` L683 — row 0 = the DB path with file count / with-content /
   total size; then top-20 pseudo-index roots (first two path components of file
   paths) by file count. Columns `index, files, with_content, total_size`.
-- `fieldsummary N` L777 — over `_SUMMARY_FIELDS` L669 (13 columns): per field
+- `fieldsummary N` branch — over `_SUMMARY_FIELDS` (13 columns): per field
   `distinct` + `coverage %`.
-- `sourcetypes` L770 — `GROUP BY extension, file_type ORDER BY count DESC LIMIT ?`.
-- `stats` L792 — `SELECT <select> {base} GROUP BY <group> ORDER BY 2 DESC LIMIT 500`
+- `sourcetypes` branch — `GROUP BY extension, file_type ORDER BY count DESC LIMIT ?`.
+- `bucket <span>` / `timechart count [by f]` branch — time buckets (Timeline
+  above); `bucket` takes the literal span (`bucket 1h`), `timechart` auto-picks its
+  width; both cap output at `limit` (500) and slice via a trailing `head`/`tail`.
+- `stats` branch — `SELECT <select> {base} GROUP BY <group> ORDER BY 2 DESC LIMIT 500`
   (group col first in select ⇒ `ORDER BY 2` sorts by the first aggregate).
 - `dedupe [fast] [N]` L800 — `duplicates.find_duplicate_groups(db, scope=(base,
   params), fast_hash, limit)`: ONE query path with the Duplicates tab (04 §1).
@@ -173,27 +191,37 @@ first ladder value with `span/width ≤ 40` (else 30d); then
 - Config commands → `_run_config` L706: applies each stage to `IngestionStore`,
   then `reindex_all()`; `IngestionError` → `VplError`. Result df column `action`.
 
-### `run_vpl(db, stages, default_limit=1000)` L742 — execution order
-1. Any config stage → `_run_config` short-circuit (L747).
-2. Stage selection L752–759: all search/where stages; **last** sort/fields/stats/
-   sourcetypes/fieldsummary/dedupe; `head = min(all heads)`; **first** IndexesStage.
-3. `index list` branch L764.
-4. Report branches (sourcetypes / fieldsummary / stats / dedupe) above; else file
-   rows L816-818: default `ORDER BY bm25(content) ASC` when searches exist (best
-   relevance first), else `modified_at_epoch DESC`; `SELECT f.* {base} ORDER BY
-   <order> LIMIT head`.
-5. Extracted fields surfaced as DataFrame columns L822-833 (`SELECT id,
-   extracted_json WHERE id IN (…)`; keys added unless the column already exists).
-6. `total` L834 = `len(df)`; re-counted via `vpl_count`-style query only when the
-   head cap was hit.
-7. `fields` applied last L840: unknown *and unbuildable* names → VplError; names
+### `run_vpl(db, stages, default_limit=DEFAULT_LIMIT)` — execution order
+1. Any config stage → `_run_config` short-circuit (rule applied to the
+   `IngestionStore`, then `reindex_all()`; `IngestionError` → `VplError`).
+2. Stage selection: all search/where stages; one window stage (the lone
+   Head/Tail) plus one each of sort/fields/stats/sourcetypes/fsum/bucket/tchart/
+   dedupe (`next(reversed(…))` = last *if* duplicated — duplication is already
+   rejected at parse time, so the executor never has to pick a winner itself);
+   **first** IndexesStage.
+3. `index list` branch (a window stage slices its rows too).
+4. Report branches (sourcetypes / fieldsummary / bucket+timechart / stats /
+   dedupe) run ABOVE the file-row branch: default `ORDER BY bm25(content) ASC`
+   when searches exist (best relevance first), else `modified_at_epoch DESC`.
+   `head` slices from the front (`LIMIT n`); `tail` counts matches first, then
+   reads `[total-n, total)` — `total` stays the full match count (same display
+   semantics as head's cap).
+5. Extracted fields surfaced as DataFrame columns (`SELECT id, extracted_json
+   WHERE id IN (…)`; keys added unless the column already exists).
+6. `total` = `len(df)` for reports and sliced reports; re-counted via COUNT(*)
+   only when a file-row head slice hit the cap (tail always knows its total).
+7. `fields` applied last: unknown *and unbuildable* names → VplError; names
    buildable in `ctx.cols` but absent from the result (e.g. `ext` vs `extension`)
    are **silently dropped**; output order follows the request.
-8. `summary` L847 = ` | `-joined per-stage renderings.
+8. `summary` = ` | `-joined per-stage renderings (tail renders as `tail N`).
 
 ### Gotchas
-- Multiple search/where stages AND-combine; only the **last** sort/fields/stats/
-  report stage counts; smallest `head` wins.
+- Multiple search/where stages AND-combine. Everything else is exclusive by a
+  **parse-time guard**: two report stages, two window stages, or `sort`/`top`
+  after a report raise `VplError` (F13 retired the old "last one wins / smallest
+  head wins" leniency that could half-apply). A lone `head`/`tail` *after* a
+  report DOES slice its rows — and then `total` = sliced report rows, not
+  matched files.
 - No filesystem re-scan after config commands — `reindex_all()` rewrites derived
   columns only.
 

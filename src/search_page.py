@@ -19,15 +19,16 @@ import streamlit as st
 from file_actions import open_path, reveal_path
 from saved_searches import (TIME_RANGES, SavedSearchStore, SchedulerThread,
                             load_scheduler_interval, time_range_bounds)
-from vpl_parser import (DedupeStage, ExtractAddStage, ExtractRmStage,
-                        FieldSummaryStage, IndexAddStage, IndexesStage,
-                        IndexRmStage, SearchStage, SourcetypeAddStage,
-                        SourcetypeRmStage, SourcetypesStage, StatsStage,
-                        VplError, WhereStage,
+from vpl_parser import (BucketStage, DedupeStage, ExtractAddStage, ExtractRmStage,
+                        FieldSummaryStage, IndexAddStage, IndexesStage, IndexRmStage,
+                        SearchStage, SourcetypeAddStage, SourcetypeRmStage,
+                        SourcetypesStage, StatsStage, TimechartStage, VplError,
+                        WhereStage,
                         add_time_range, parse_vpl, run_vpl, vpl_count,
                         vpl_field_counts, vpl_timeline)
 
-VPL_STARTS = ('search ', 'where ', 'stats ', 'sort ', 'head ', 'fields ',
+VPL_STARTS = ('search ', 'where ', 'stats ', 'sort ', 'head ', 'tail ', 'top ',
+              'fields ', 'bucket ', 'timechart',
               'sourcetypes', 'sourcetype ', 'fieldsummary', 'index ', 'indexes',
               'extract ', 'dedupe', 'duplicates')
 
@@ -56,7 +57,8 @@ def _to_pipeline(q: str) -> str:
 def _highlight_terms(q: str):
     """Words worth bolding in previews (skip commands and stopwords)."""
     skip = set(VPL_STARTS) | {'and', 'or', 'not', 'by', 'as', 'count', 'sum',
-                              'avg', 'min', 'max', 'contains', 'head', 'fields',
+                              'avg', 'min', 'max', 'contains', 'head', 'tail', 'top',
+                              'bucket', 'timechart', 'fields',
                               'stats', 'sort', 'where', 'search', 'list',
                               'sourcetypes', 'sourcetype', 'fieldsummary', 'index',
                               'indexes', 'add', 'rm', 'remove', 'delete', 'extract',
@@ -311,12 +313,12 @@ def _export_payloads(df):
 
 def _is_report(out: dict) -> bool:
     """True when the pipeline ends in a report/config command (stats,
-    sourcetypes, fieldsummary, dedupe, index list, index add/rm, sourcetype add/rm,
-    extract add/rm) — those return summary rows, not files."""
+    sourcetypes, fieldsummary, dedupe, bucket, timechart, index list, index add/rm,
+    sourcetype add/rm, extract add/rm) — those return summary rows, not files."""
     return any(isinstance(s, (StatsStage, SourcetypesStage, FieldSummaryStage,
-                              DedupeStage, IndexesStage, IndexAddStage, IndexRmStage,
-                              SourcetypeAddStage, SourcetypeRmStage,
-                              ExtractAddStage, ExtractRmStage))
+                              DedupeStage, IndexesStage, BucketStage, TimechartStage,
+                              IndexAddStage, IndexRmStage, SourcetypeAddStage,
+                              SourcetypeRmStage, ExtractAddStage, ExtractRmStage))
                for s in out['stages'])
 
 
