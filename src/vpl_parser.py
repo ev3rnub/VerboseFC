@@ -726,13 +726,18 @@ def _run_config(db, cfg: list) -> VplResult:
                 store.add_sourcetype(s.name, s.exts, s.path_contains, s.content_regex)
                 actions.append(f"sourcetype add {s.name}")
             elif isinstance(s, SourcetypeRmStage):
-                store.delete_sourcetype(_sourcetype_id(store, s.name))
+                # Name-based: clear EVERY rule row with this name (the table
+                # has no unique constraint; deleting only the first row left
+                # duplicate rules active).
+                if not store.delete_sourcetype_by_name(s.name):
+                    raise VplError(f"sourcetype rm: no sourcetype named '{s.name}'")
                 actions.append(f"sourcetype rm {s.name}")
             elif isinstance(s, ExtractAddStage):
                 store.add_field(s.name, s.regex, s.sourcetype)
                 actions.append(f"extract add {s.name}")
             elif isinstance(s, ExtractRmStage):
-                store.delete_field(_field_id(store, s.name))
+                if not store.delete_field_by_name(s.name):
+                    raise VplError(f"extract rm: no extraction named '{s.name}'")
                 actions.append(f"extract rm {s.name}")
         stats = store.reindex_all()
     except IngestionError as e:
@@ -749,20 +754,6 @@ def _index_id(store, name: str) -> int:
         if i['name'] == name:
             return i['id']
     raise VplError(f"index rm: no index named '{name}'")
-
-
-def _sourcetype_id(store, name: str) -> int:
-    for r in store.list_sourcetypes():
-        if r['name'] == name:
-            return r['id']
-    raise VplError(f"sourcetype rm: no sourcetype named '{name}'")
-
-
-def _field_id(store, name: str) -> int:
-    for r in store.list_fields():
-        if r['name'] == name:
-            return r['id']
-    raise VplError(f"extract rm: no extraction named '{name}'")
 
 
 def run_vpl(db, stages: list, default_limit: int = DEFAULT_LIMIT) -> VplResult:

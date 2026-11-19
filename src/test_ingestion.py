@@ -164,6 +164,15 @@ def main():
     assert _names(r) == [], _names(r)  # rule gone…
     r = run_vpl(db, parse_vpl('where sourcetype==image', db))
     assert _names(r) == ['photo.png'], _names(r)  # …photo.png back to its category
+    # duplicate-add (no unique constraint): rm must clear EVERY row with the
+    # name — pre-fix only the first row went, so the duplicate kept matching.
+    r = run_vpl(db, parse_vpl('sourcetype add pngtype exts=png', db))
+    r = run_vpl(db, parse_vpl('sourcetype add pngtype exts=png', db))
+    r = run_vpl(db, parse_vpl('sourcetype rm pngtype', db))
+    r = run_vpl(db, parse_vpl('where sourcetype==pngtype', db))
+    assert _names(r) == [], _names(r)  # both duplicate rows gone
+    r = run_vpl(db, parse_vpl('where sourcetype==image', db))
+    assert _names(r) == ['photo.png'], _names(r)
     # extract rm: errkind + errword still live until removed here via VPL
     r = run_vpl(db, parse_vpl('extract rm errkind', db))
     assert 'applied 1' in r.summary, r.summary
