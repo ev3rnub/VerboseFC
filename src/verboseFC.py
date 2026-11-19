@@ -16,12 +16,14 @@ import streamlit as st
 from content_extractor import ContentExtractor
 from db import SearchDatabase
 from db_stats import collect_db_stats
+from duplicates import find_duplicate_groups, has_hash_data
 from indexer import FileIndexer
 from search_engine import SearchEngine, create_search_engine
 from scan_runner import ScanController, get_human_size
 from file_actions import (open_path, reveal_path, move_to_trash, backup_move,
                         duplicate_mover_targets, move_files_out)
 from watcher import FolderWatcher
+from watch_indexer import WatchIndexLoop
 from saved_searches import SavedSearchStore
 from search_page import render_search_tab
 from ingestion import IngestionStore
@@ -41,12 +43,14 @@ DISKMAP_MAX_ROWS = 2000
 def _dup_group_key(group) -> str:
     """Stable id for a duplicate group, independent of its position in the list.
 
-    Group widgets used to be keyed by their index in dup_groups, so when a group
-    disappeared (after an apply, or after the hash/dedup setting changed) the
-    stored 'kept copy' belonged to a different group and a group could end up
-    with no valid keeper selected — moving every copy in it.
+    F9 moved the source of groups from the scan-results DataFrame to the
+    index DB (duplicates.find_duplicate_groups), but the widget keys still
+    need an id that changes exactly when the group's *membership* changes:
+    the sorted joined member paths give that, so a keeper/action selection
+    can never be applied to a group whose copies are no longer the copies
+    it was chosen for (the bug that made a stale selection move every copy).
     """
-    paths = '|'.join(sorted(group['full_path'].tolist()))
+    paths = '|'.join(sorted(group['paths']))
     return hashlib.sha1(paths.encode('utf-8', 'replace')).hexdigest()[:12]
 
 
@@ -346,6 +350,15 @@ def main():
         indexer = st.session_state['indexer']
         search_engine = st.session_state['search_engine']
 
+    # --- Watch-loop rebind (mirrors the services rebuild above) ---
+    # A Persistent-Index or hashing change swapped the engine mid-run: a
+    # running watch loop must rebind too, or it keeps writing alert rows
+    # and index updates into the abandoned database.
+    _watch_loop = st.session_state.get('watch_loop')
+    if _watch_loop is not None and (_watch_loop.db is not db
+                                    or _watch_loop.indexer is not indexer):
+        _watch_loop.rebind(db, indexer)
+
     # --- Scan control (pause / resume / cancel) ---
     controller: Optional[ScanController] = st.session_state.get('scan_controller')
 
@@ -364,16 +377,25 @@ def main():
             }
             index_fn = None
             if enable_indexing:
-                def index_fn(files, progress_callback, should_stop, is_paused):
-                    # Reuses the scan's file list — no second directory walk
+                def index_fn(files, progress_callback, should_stop, is_paused,
+                             scan_hashes=None):
+                    # Reuses the scan's file list — no second directory walk,
+                    # and scan_hashes lets the indexer skip its own hash pass
+                    # (one hash read per file per scan instead of two).
                     return indexer.index_files(
                         files,
                         workers=workers,
                         progress_callback=progress_callback,
                         should_stop=should_stop,
                         is_paused=is_paused,
-                        skip_unchanged=persistent_index
+                        skip_unchanged=persistent_index,
+                        scan_hashes=scan_hashes,
                     )
+            # Keep the watch loop off the index while this scan runs (F10):
+            # the loop's scan_active polls this holder, so a loop that started
+            # before this scan defers on the live controller — during a pause
+            # too — and drains its backlog once the scan completes or cancels.
+            st.session_state.setdefault('scan_cell', {})['ctrl'] = controller
             controller.start(root, max_depth, workers, hash_opts, index_fn)
             st.session_state['scan_controller'] = controller
             st.session_state['fast_hash_used'] = fast_hash
@@ -611,22 +633,36 @@ def main():
                     st.rerun()
 
             with tab2:
-                # Pick the best available hash column for duplicate detection
+                # F9: duplicate groups come from the INDEX DATABASE, not from an
+                # in-session result frame: the same find_duplicate_groups() the
+                # `dedupe` VPL report stage and the whole-index `dedupe` query
+                # run (one shared query path). The tab therefore works on a
+                # fresh restart with no re-scan, and every applied move deletes
+                # the index rows of its moved copies, so ghost files never
+                # return to haunt this view.
+
+                # Pick the best available hash column (collision list below)
                 hash_col = None
                 if 'sha256' in df.columns and (df['sha256'] != '').any():
                     hash_col = 'sha256'
                 elif 'md5' in df.columns and (df['md5'] != '').any():
                     hash_col = 'md5'
 
-                if hash_col is None:
-                    st.info("No hashes were computed for this scan. Enable MD5 or SHA256 in the sidebar Hashing Options to detect duplicates.")
-                else:
-                    fast_mode = bool(st.session_state.get('fast_hash_used'))
-                    mode_note = " (fast mode: first 1 MB + size — rare false positives possible)" if fast_mode else ""
-                    keys = [hash_col] + (['size_bytes'] if fast_mode else [])
-                    grouped = df[df[hash_col] != ''].groupby(keys)
-                    dup_groups = [g for _, g in grouped if len(g) > 1]
+                fast_mode = bool(st.session_state.get('fast_hash_used'))
+                db_has_hashes = has_hash_data(db)
+                dup_groups = (find_duplicate_groups(db, fast_hash=fast_mode,
+                                                    return_files=True)
+                              if db_has_hashes else [])
+                mode_note = " (fast mode: first 1 MB + size — rare false positives possible)" if fast_mode else ""
 
+                if not db.get_file_count():
+                    st.info("The search index is empty this session — start a Scan & Index "
+                            "run (with hashing on), or keep Persistent Index on to reload "
+                            "the last index at launch.")
+                elif not db_has_hashes:
+                    st.info("No hashes were computed for this scan. Enable MD5 or SHA256 in the sidebar Hashing Options to detect duplicates.")
+                    hash_col = None
+                else:
                     st.subheader(f"👯 Duplicate Groups ({len(dup_groups)}){mode_note}")
 
                     if not dup_groups:
@@ -658,13 +694,19 @@ def main():
                         # drawn below), so Apply can still be disabled when nothing
                         # is picked — st.session_state already holds them this run.
 
-                        pending_keys = [k for k in list(st.session_state.keys())
-                                        if k.startswith('dupgrp_') and st.session_state[k]]
+                        # Restricted to the CURRENT group list on purpose: session
+                        # state keeps dupgrp_ keys from earlier views/pages, and a
+                        # global key scan would let a stale tick disable-count
+                        # against groups that no longer exist here.
+                        pending_keys = [f"dupgrp_{_dup_group_key(g)}"
+                                        for g in dup_groups[:DUP_GROUPS_SHOWN]
+                                        if st.session_state.get(f"dupgrp_{_dup_group_key(g)}",
+                                                                 False)]
                         if pending_keys:
-                            n_copies = 0
-                            for g in dup_groups[:DUP_GROUPS_SHOWN]:
-                                if st.session_state.get(f"dupgrp_{_dup_group_key(g)}", False):
-                                    n_copies += len(g) - 1
+                            n_copies = sum(g['count'] - 1
+                                           for g in dup_groups[:DUP_GROUPS_SHOWN]
+                                           if st.session_state.get(
+                                               f"dupgrp_{_dup_group_key(g)}", False))
                             dest = ('trashed' if action == 'Move to Trash'
                                     else 'moved to ' + backup_path)
                             st.warning(f"{n_copies} duplicate copies in {len(pending_keys)} "
@@ -689,25 +731,21 @@ def main():
                             nonlocal df
                             moved, failed = 0, 0
                             messages = []
-                            for i, group in enumerate(dup_groups[:DUP_GROUPS_SHOWN]):
-                                gkey = _dup_group_key(group)
+                            for g in dup_groups[:DUP_GROUPS_SHOWN]:
+                                gkey = _dup_group_key(g)
                                 if not st.session_state.get(f'dupgrp_{gkey}', False):
                                     continue
-                                keeper_idx = st.session_state.get(f'dupkeep_{gkey}')
-                                labels = [int(x) for x in group.index.tolist()]
-                                # Resolve the radio value to a path. A label that
-                                # is stale (the frame changed since the radio was
-                                # drawn) resolves to no keeper at all.
-                                keeper_path = None
-                                if (keeper_idx is not None and int(keeper_idx) in labels
-                                        and int(keeper_idx) in df.index):
-                                    keeper_path = df.loc[int(keeper_idx), 'full_path']
-                                paths = [df.loc[idx, 'full_path'] for idx in group.index
-                                         if idx in df.index]
+                                # The radio key stores the kept copy's PATH (it used to
+                                # store a DataFrame row label). A stale selection — group
+                                # membership changed since it was made — resolves to no
+                                # valid keeper and the WHOLE group is skipped by
+                                # duplicate_mover_targets, never moved wholesale.
+                                keeper_path = st.session_state.get(f'dupkeep_{gkey}')
+                                paths = list(g['paths'])
                                 targets, skip = duplicate_mover_targets(paths, keeper_path)
                                 if skip:
                                     failed += 1
-                                    messages.append(f"SKIPPED ({skip}): {group['name'].iloc[0]}")
+                                    messages.append(f"SKIPPED ({skip}): {g['name']}")
                                     continue
                                 for path in targets:
                                     try:
@@ -717,21 +755,31 @@ def main():
                                             msg = backup_move(path, backup_path, str(root))
                                         messages.append(msg)
                                         moved += 1
-                                        # Filter, not drop(index=...): the row labels of
-                                        # the other groups stay valid for this pass.
+                                        # A moved file leaves the results frame AND the
+                                        # index: a file that left the disk must not stay
+                                        # findable, and without the delete the DB-backed
+                                        # group query (and the Search tab) would keep
+                                        # listing its ghost next to the copies that are
+                                        # still there. Same double effect as the File
+                                        # List's Move/Delete apply, its test docstring
+                                        # included.
                                         df = df[df['full_path'] != path]
+                                        try:
+                                            db.delete_file_by_path(path)
+                                        except Exception:
+                                            pass  # a stale index row is cosmetic; a wrong delete is not
                                     except Exception as e:
                                         failed += 1
                                         messages.append(f"FAILED: {path} — {e}")
                             st.session_state['scan_results'] = df
                             if moved or failed:
-                                # Rebuild the group list from the filtered frame and
+                                # Re-query the group list from the DB on rerun and
                                 # carry the report across the rerun, so a trashed
                                 # copy never lingers in an expanded group. Keeper/act
                                 # selections are dropped only for groups that were
-                                # actually acted on (their row-label ids belong to
-                                # the pre-move frame); untouched groups keep their
-                                # tick and keeper choice.
+                                # actually acted on (their membership — and with it
+                                # their path-hash group key — changed); untouched
+                                # groups keep their tick and keeper choice.
                                 for g in dup_groups[:DUP_GROUPS_SHOWN]:
                                     gk = _dup_group_key(g)
                                     if st.session_state.get(f'dupgrp_{gk}', False):
@@ -747,53 +795,57 @@ def main():
                         def _short_hash(h: str) -> str:
                             return h[:12] + '…' if len(h) > 16 else h
 
-                        total_selected = 0
-                        for i, group in enumerate(dup_groups[:DUP_GROUPS_SHOWN]):
-                            first = group.iloc[0]
-                            gkey = _dup_group_key(group)
-                            n = len(group)
-                            with st.expander(f"🔁 {n} copies — {first['size_human']} — {first['name']}"):
+                        for g in dup_groups[:DUP_GROUPS_SHOWN]:
+                            gkey = _dup_group_key(g)
+                            gdf = pd.DataFrame(g['files'])
+                            with st.expander(f"🔁 {g['count']} copies — {g['size_human']} — {g['name']}"):
                                 # Per-copy details: the hash that grouped these files,
                                 # plus size and modified time for every copy. In fast
                                 # mode a group is only a candidate duplicate (first 1 MB
-                                # + size), and unreadable files share the literal
-                                # 'ERROR' hash — both are visible here before any move.
-                                shown = group.copy()
-                                shown['hash'] = shown[hash_col].map(_short_hash)
-                                cols = ['full_path', 'size_human', 'hash']
-                                if 'modified_at' in shown.columns:
-                                    cols.append('modified_at')
+                                # + size); unreadable files (the literal 'ERROR' digest)
+                                # and hash-less rows are skipped by the grouping query
+                                # itself, so every listed group is same-content.
+                                shown = gdf.copy()
+                                shown['hash'] = shown['hash'].map(_short_hash)
                                 st.dataframe(
-                                    shown[cols],
+                                    shown[['full_path', 'size_human', 'hash', 'modified_at']],
                                     hide_index=True,
                                     column_config={
                                         'full_path': st.column_config.TextColumn("Path"),
                                         'size_human': st.column_config.TextColumn("Size"),
-                                        'hash': st.column_config.TextColumn(hash_col.upper()),
+                                        'hash': st.column_config.TextColumn(g['hash_col'].upper()),
                                         'modified_at': st.column_config.TextColumn("Modified"),
                                     },
                                     width='stretch',
                                 )
-                                # Oldest file is kept by default
-                                keeper_default = int(group['modified_at_epoch'].idxmin())
+                                # Oldest file is kept by default; the selection is
+                                # keyed by PATH, and Apply re-checks that the kept
+                                # path still belongs to the group before moving.
+                                paths = gdf['full_path'].tolist()
+                                epochs = [e if e is not None else float('inf')
+                                          for e in gdf['modified_at_epoch'].tolist()]
+                                epoch_by_path = dict(zip(paths, gdf['modified_at_epoch']))
+                                keeper_default = int(min(range(len(paths)),
+                                                         key=lambda j: epochs[j]))
                                 keeper = st.radio(
                                     "Keep this copy",
-                                    group.index.tolist(),
-                                    index=group.index.tolist().index(keeper_default),
-                                    format_func=lambda idx, g=group: f"{g.loc[idx, 'full_path']}  (modified {time.ctime(g.loc[idx, 'modified_at_epoch'])})",
+                                    paths,
+                                    index=keeper_default,
+                                    format_func=lambda p, e=epoch_by_path: f"{p}  (modified {time.ctime(e[p] if e[p] is not None else 0)})",
                                     key=f"dupkeep_{gkey}"
                                 )
                                 act = st.checkbox("Act on this group (move the other copies)", key=f"dupgrp_{gkey}")
 
                         st.divider()
-                        st.subheader("Filename Collision (Same name, different content)")
-                        name_groups = df[df[hash_col] != ''].groupby('name')[hash_col].nunique()
-                        colliding_names = name_groups[name_groups > 1].index
-                        dupes_name = df[df['name'].isin(colliding_names)]
-                        if not dupes_name.empty:
-                            st.dataframe(dupes_name)
-                        else:
-                            st.write("No filename collisions found.")
+                        if hash_col:
+                            st.subheader("Filename Collision (Same name, different content)")
+                            name_groups = df[df[hash_col] != ''].groupby('name')[hash_col].nunique()
+                            colliding_names = name_groups[name_groups > 1].index
+                            dupes_name = df[df['name'].isin(colliding_names)]
+                            if not dupes_name.empty:
+                                st.dataframe(dupes_name)
+                            else:
+                                st.write("No filename collisions found.")
 
             with tab3:
                 st.subheader("Directory Structure")
@@ -906,8 +958,19 @@ def main():
             st.session_state['watch_paths'] = []
 
         watcher = st.session_state.get('watcher')
-        if watcher is not None and not watcher.is_alive():
-            st.session_state['watcher'] = watcher = None
+        watch_loop = st.session_state.get('watch_loop')
+        if watch_loop is not None and not watch_loop.is_alive():
+            watch_loop = None
+        if watcher is not None and (not watcher.is_alive() or watch_loop is None):
+            # A dead Observer or a dead consumer makes the badge and the
+            # staleness line lie — tear the pair down so Start monitoring
+            # re-arms both instead of trusting a half-dead pipeline.
+            watcher = None
+            watch_loop = None
+        if watcher is None:
+            watch_loop = None   # an orphan loop without a watcher indexes nothing
+        st.session_state['watcher'] = watcher
+        st.session_state['watch_loop'] = watch_loop
 
         # Same native folder picker as the sidebar Base Path: browse instead
         # of typing, with the text box kept for typed paths and headless runs.
@@ -956,19 +1019,23 @@ def main():
         # Start / stop monitoring
         if watcher is None:
             if st.button("🟢 Start monitoring", type="primary", disabled=not st.session_state['watch_paths']):
-                def on_event(event_type, path, name, watch_path):
-                    # Resolved at event time: this callback outlives the render
-                    # that created it, and the index object can be swapped when
-                    # the Persistent Index setting changes.
-                    # Failures are kept instead of swallowed, so a Watch tab
-                    # badge that never moves can actually be diagnosed.
-                    try:
-                        db_holder['db'].add_alert(event_type, path, name, watch_path)
-                    except Exception as e:
-                        errors = db_holder.setdefault('watch_errors', [])
-                        if len(errors) < 20:
-                            errors.append(f"{event_type} {path}: {type(e).__name__}: {e}")
-                watcher = FolderWatcher(on_event)
+                # Watch→index loop (F10): the Observer thread only enqueues events
+                # into a bounded queue (overflow counted + logged, never blocks the
+                # Observer); one consumer thread does the alert write plus the index
+                # effect on a debounced ~2 s settle window, and defers while a scan
+                # is in flight (running/paused/cancelling) instead of racing it.
+                # Plain dict holders (not st.session_state) because the loop's
+                # consumer thread polls these from outside the ScriptRunContext.
+                scan_cell = st.session_state.setdefault('scan_cell', {})
+                auto_idx = st.session_state.setdefault('watch_auto_index', {})
+                watch_loop = WatchIndexLoop(
+                    db, indexer,
+                    scan_active=lambda: (scan_cell.get('ctrl') is not None
+                                         and scan_cell['ctrl'].is_active()),
+                    index_enabled=lambda wp: auto_idx.get(wp, True),
+                )
+                watcher = FolderWatcher(watch_loop.handle)
+                st.session_state['watch_loop'] = watch_loop
                 st.session_state['watcher'] = watcher
                 for wp in st.session_state['watch_paths']:
                     try:
@@ -979,25 +1046,48 @@ def main():
             st.info("Monitoring is stopped. Add folders above, then start monitoring.")
         else:
             st.success(f"🟢 Monitoring {len(watcher.watched_paths())} folder(s) in real time.")
+            if watch_loop is not None:
+                _s = watch_loop.stats()
+                st.caption(
+                    "Index refresh: "
+                    f"{_s['processed']} event(s) drained — {_s['indexed']} indexed, "
+                    f"{_s['purged']} purged, {_s['skipped_unchanged']} unchanged skips, "
+                    f"{_s['dropped']} dropped at the queue cap, {_s['errors']} error(s).")
             watch_errors = db_holder.get('watch_errors') or []
             if watch_errors:
                 st.warning(f"{len(watch_errors)} change event(s) could not be recorded "
                            "(last 20 kept). Latest: " + " | ".join(watch_errors[-3:]))
             if st.button("🔴 Stop monitoring"):
                 watcher.stop()
+                if watch_loop is not None:
+                    watch_loop.stop()
                 st.session_state['watcher'] = None
+                st.session_state['watch_loop'] = None
                 st.rerun()
 
         # Manage watched folders
         if st.session_state['watch_paths']:
             st.write("**Watched folders:**")
+            auto_idx = st.session_state.setdefault('watch_auto_index', {})
             for wp in list(st.session_state['watch_paths']):
-                c1, c2 = st.columns([5, 1])
+                c1, c2, c3 = st.columns([4, 2, 1])
                 with c1:
                     st.write(f"📁 `{wp}`")
                 with c2:
+                    # Alert-only watching stays possible per folder: watchers on
+                    # huge trees can fire thousands of events a second, so the
+                    # queue cap protects the database — this switch removes the
+                    # churn (and the index churn) for whole roots.
+                    auto_idx[wp] = st.checkbox(
+                        "Auto-index", value=True, key=f"watch_ai_{wp}",
+                        help="Also re-index changed files (not just log alerts). "
+                             "Turn off for huge/noisy trees to keep the index "
+                             "refresh quiet on this folder — alerts keep being "
+                             "logged while monitoring runs.")
+                with c3:
                     if st.button("Remove", key=f"unwatch_{wp}"):
                         st.session_state['watch_paths'].remove(wp)
+                        auto_idx.pop(wp, None)
                         if watcher:
                             for wid, w in list(watcher.watches.items()):
                                 if w['path'] == wp:

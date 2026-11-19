@@ -101,24 +101,31 @@ Sub-tabs `["📄 File List", "👯 Duplicates", "🌳 Tree View"]`.
   The `(moved, missing, failed, messages)` report rides to the next render in
   `mv_apply_note` and prints above the table; `mover_files`/`mover_confirm` are
   popped on apply so the next batch needs a fresh pick + tick.
-- Duplicates (L586–769): hash column preference **sha256 → md5** (first with any
-  non-empty value). `fast_hash_used` ⇒ group key = `[hash_col, 'size_bytes']` and a
-  false-positive caveat note. Action radio `["Move to Trash","Move to backup folder"]`
-  + "Backup folder" text (default `~/verbosefc_backups`). Only the first 100 groups
-  (`DUP_GROUPS_SHOWN`) are actionable.
-  Per group (`st.expander`): per-copy table (path, size, truncated hash `h[:12]+'…'`,
-  modified), `st.radio("Keep this copy", …, key=f"dupkeep_{gkey}")` — default keeper
-  is the **oldest** (`modified_at_epoch.idxmin()`), `st.checkbox("Act on this group…",
+- Duplicates (L696–896): groups come **from the index DB** (F9) — every render
+  re-queries `duplicates.find_duplicate_groups(db, fast_hash=fast_mode,
+  return_files=True)` over the whole index, so the tab works on a fresh restart
+  with no re-scan; an empty DB shows the scan hint, a hashless DB the hashing
+  hint (both skip the tab). `fast_hash_used` ⇒ group key `(hash, size_bytes)` +
+  the false-positive caveat note. Action radio `["Move to Trash","Move to backup
+  folder"]` + "Backup folder" text (default `~/verbosefc_backups`). Only the
+  first 100 groups (`DUP_GROUPS_SHOWN`) are actionable. Per group
+  (`st.expander`): per-copy table (path, size, truncated hash `h[:12]+'…'`,
+  modified) built from `group['files']`,
+  `st.radio("Keep this copy", …, key=f"dupkeep_{gkey}")` — default keeper is the
+  **oldest** copy (None mtimes sort last), `st.checkbox("Act on this group…",
   key=f"dupgrp_{gkey}")`. Group key `gkey = sha1('|'.join(sorted(paths)))[:12]`
-  (content-based, survives list changes).
-  Confirmation: `dup_confirm` checkbox + tally from populated `dupgrp_*` keys +
-  **🚚 Apply to selected groups** (`dup_apply`). Nested `_apply_duplicate_groups()`
-  L660: validates keeper against group labels *and* `df.index`;
-  `duplicate_mover_targets(paths, keeper)` guards the keeper; moves via
-  `move_to_trash` / `backup_move(path, backup_root, scan_root)`; removes moved rows
-  by filtering (not dropping by label) to keep other groups' labels valid; report via
-  `dup_apply_note` popped on next render.
-- Collisions (L762): `groupby('name')[hash_col].nunique() > 1`.
+  (membership-based: a group whose copies changed gets a new key, so a stale
+  keeper/action selection can never act on a different group's copies).
+  Confirmation: `dup_confirm` checkbox + tally over *this render's* group keys +
+  **🚚 Apply to selected groups** (`dup_apply`). Nested `_apply_duplicate_groups()`:
+  resolves the keeper by **path** (the radio value is the path now, not a row
+  label); `duplicate_mover_targets(paths, keeper)` skips the whole group when the
+  keeper does not resolve; moves via `move_to_trash` / `backup_move(path,
+  backup_root, scan_root)`; each moved path leaves the results frame (filter)
+  **and** the index (`db.delete_file_by_path`) so moved ghosts stay gone; the
+  re-query on rerun needs no keep-key clearing, keys that did act are popped.
+- Collisions (L886–896): `groupby('name')[hash_col].nunique() > 1` (still
+  frame-based; skipped when the frame has no usable hash column).
 - Tree View (L771): built from the in-memory `df['full_path']` (no second walk),
   `render_tree` L786 sorts dirs first, `st.code(..., height=600)`.
 

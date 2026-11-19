@@ -1,13 +1,15 @@
 # 03 — Query Engines: VPL & Keyword Search
 
-Files: `src/vpl_parser.py` (807 L), `src/search_engine.py` (262 L).
+Files: `src/vpl_parser.py`, `src/search_engine.py`, `src/duplicates.py`.
+`dedupe`/`duplicates` group through `src/duplicates.py` (`find_duplicate_groups`)
+— the same function the Duplicates tab calls (one query path; see 04 §1).
 
 ## 1. `vpl_parser.py` — the VPL pipeline language
 
 The Search tab routes **every** query through this module (`search_page._to_pipeline`
 prefixes bare keywords with `search `). Grammar overview: stages separated by `|`,
 first stage must be a primary command (`search`, `where`, `stats`, `sourcetypes`,
-`fieldsummary`, `index …`, or a config command).
+`fieldsummary`, `dedupe`, `index …`, or a config command).
 
 ### Errors
 `VplError(ValueError)` L38 — raised for *every* parse/translation failure with a
@@ -47,7 +49,8 @@ while a shadowing bare name does not.
 ### Stage objects L113–163
 `SearchStage(match)` 113 · `WhereStage(sql, params)` 117 · `SortStage(order)` 121 ·
 `HeadStage(n)` 125 · `FieldsStage(cols)` 129 · `StatsStage(select, group)` 133 ·
-`SourcetypesStage(limit)` 137 · `FieldSummaryStage(limit)` 141 · `IndexesStage` 145 ·
+`SourcetypesStage(limit)` 137 · `FieldSummaryStage(limit)` 141 · `DedupeStage(fast, limit)` 150 ·
+`IndexesStage` 145 ·
 `IndexAddStage(name, path_prefix, exts)` 148 · `IndexRmStage(name)` 152 ·
 `SourcetypeAddStage(name, exts, path_contains, content_regex)` 156 ·
 `ExtractAddStage(name, regex, sourcetype)` 161.
@@ -101,6 +104,10 @@ is wrapped as `(<match>)` and bound as the FTS5 `MATCH ?` argument — users get
   (`size`, `modified`, `created`). Default alias `<func>_<col>`; duplicates rejected.
   Group column placed **first** in the select list.
 - `sourcetypes [N]` L410 / `fieldsummary [N]` L414 via `_parse_limit` L401 (default 20).
+- `dedupe [fast] [N]` L429 (`duplicates` alias) — `fast` switches to the fast-hash
+  key `(hash, size_bytes)`; N caps the number of groups (default `DEFAULT_LIMIT`).
+  Groups via `duplicates.find_duplicate_groups`; result columns `hash, count,
+  size, paths` (JSON-encoded list) — one row per group, not per file.
 - `index` L418: only `''`/`list` for the report form; dispatch L484 →
   `IndexesStage | add | rm|remove|delete`.
 - `index add <name> <path-prefix> [exts=a,b]` L424 — name lowercased, `exts=`/`ext=`
@@ -124,55 +131,62 @@ given** (without a db, `index`/`sourcetype`/extracted fields are unknown fields)
 Each segment: first word = command, unknown → VplError with command list. `where`,
 `sort`, `stats` receive the cols map. Pipeline must contain ≥1 primary stage
 (`SearchStage, WhereStage, StatsStage, SourcetypesStage, FieldSummaryStage,
-IndexesStage` or any config stage).
+DedupeStage, IndexesStage` or any config stage).
 
 ### SQL translation & execution
-`VplResult(df, summary, total)` L552.
+`VplResult(df, summary, total)` L582.
 
-`_build_base(stages, ctx)` L557: all search matches AND-joined `(m1) AND (m2)`;
+`_build_base(stages, ctx)` L587: all search matches AND-joined `(m1) AND (m2)`;
 all where SQLs AND-joined (default `1=1`), params in stage order.
 With a search stage: `FROM files f JOIN content ON f.id = content.file_id WHERE
 content MATCH ? AND <wheres>` (FTS expr is `params[0]`); without: `FROM files f WHERE <wheres>`.
 
-`add_time_range(stages, min_epoch, max_epoch)` L576 appends a `WhereStage` on
+`add_time_range(stages, min_epoch, max_epoch)` L606 appends a `WhereStage` on
 `modified_at_epoch` — no-op for config pipelines.
-`vpl_count(db, stages)` L594 · `vpl_field_counts(db, stages, field, limit=12)` L602
+`vpl_count(db, stages)` L624 · `vpl_field_counts(db, stages, field, limit=12)` L632
 (`GROUP BY <col> ORDER BY n DESC`, unknown field → VplError).
 
-**Timeline:** `_TIMELINE_LADDER` L615 = 1m,5m,15m,1h,3h,6h,1d,3d,7d,30d.
-`vpl_timeline(db, stages, max_buckets=40)` L618: MIN/MAX of modified; bucket width =
+**Timeline:** `_TIMELINE_LADDER` L645 = 1m,5m,15m,1h,3h,6h,1d,3d,7d,30d.
+`vpl_timeline(db, stages, max_buckets=40)` L648: MIN/MAX of modified; bucket width =
 first ladder value with `span/width ≤ 40` (else 30d); then
 `SELECT (CAST(modified_at_epoch/? AS INTEGER)*?) AS b, COUNT(*) GROUP BY b` →
 `[(bucket_epoch, count)]`.
 
 **Reports:**
-- `_run_index_list(db)` L653 — row 0 = the DB path with file count / with-content /
+- `_run_index_list(db)` L683 — row 0 = the DB path with file count / with-content /
   total size; then top-20 pseudo-index roots (first two path components of file
   paths) by file count. Columns `index, files, with_content, total_size`.
-- `fieldsummary N` L746 — over `_SUMMARY_FIELDS` L639 (13 columns): per field
+- `fieldsummary N` L777 — over `_SUMMARY_FIELDS` L669 (13 columns): per field
   `distinct` + `coverage %`.
-- `sourcetypes` L737 — `GROUP BY extension, file_type ORDER BY count DESC LIMIT ?`.
-- `stats` L761 — `SELECT <select> {base} GROUP BY <group> ORDER BY 2 DESC LIMIT 500`
+- `sourcetypes` L770 — `GROUP BY extension, file_type ORDER BY count DESC LIMIT ?`.
+- `stats` L792 — `SELECT <select> {base} GROUP BY <group> ORDER BY 2 DESC LIMIT 500`
   (group col first in select ⇒ `ORDER BY 2` sorts by the first aggregate).
-- Config commands → `_run_config` L676: applies each stage to `IngestionStore`,
+- `dedupe [fast] [N]` L800 — `duplicates.find_duplicate_groups(db, scope=(base,
+  params), fast_hash, limit)`: ONE query path with the Duplicates tab (04 §1).
+  With search/where stages the grouped set is scoped to their FROM/WHERE
+  fragment (plus the time-range where); a bare `dedupe` groups the whole index.
+  `fast` keys on (hash, size); result rows are GROUPS (`hash, count, size,
+  paths` — JSON list) and `total` is the group count, not a file count.
+- Config commands → `_run_config` L706: applies each stage to `IngestionStore`,
   then `reindex_all()`; `IngestionError` → `VplError`. Result df column `action`.
 
-### `run_vpl(db, stages, default_limit=1000)` L712 — execution order
-1. Any config stage → `_run_config` short-circuit (L716).
-2. Stage selection L721–728: all search/where stages; **last** sort/fields/stats/
-   sourcetypes/fieldsummary; `head = min(all heads)`; **first** IndexesStage.
-3. `index list` branch L733.
-4. Report branches (sourcetypes / fieldsummary / stats) above; else file rows L769:
-   default `ORDER BY bm25(content) ASC` when searches exist (best relevance first),
-   else `modified_at_epoch DESC`; `SELECT f.* {base} ORDER BY <order> LIMIT head`.
-5. Extracted fields surfaced as DataFrame columns L775 (`SELECT id, extracted_json
-   WHERE id IN (…)`; keys added unless the column already exists).
-6. `total` L787 = `len(df)`; re-counted via `vpl_count`-style query only when the
+### `run_vpl(db, stages, default_limit=1000)` L742 — execution order
+1. Any config stage → `_run_config` short-circuit (L747).
+2. Stage selection L752–759: all search/where stages; **last** sort/fields/stats/
+   sourcetypes/fieldsummary/dedupe; `head = min(all heads)`; **first** IndexesStage.
+3. `index list` branch L764.
+4. Report branches (sourcetypes / fieldsummary / stats / dedupe) above; else file
+   rows L816-818: default `ORDER BY bm25(content) ASC` when searches exist (best
+   relevance first), else `modified_at_epoch DESC`; `SELECT f.* {base} ORDER BY
+   <order> LIMIT head`.
+5. Extracted fields surfaced as DataFrame columns L822-833 (`SELECT id,
+   extracted_json WHERE id IN (…)`; keys added unless the column already exists).
+6. `total` L834 = `len(df)`; re-counted via `vpl_count`-style query only when the
    head cap was hit.
-7. `fields` applied last L793: unknown *and unbuildable* names → VplError; names
+7. `fields` applied last L840: unknown *and unbuildable* names → VplError; names
    buildable in `ctx.cols` but absent from the result (e.g. `ext` vs `extension`)
    are **silently dropped**; output order follows the request.
-8. `summary` L800 = ` | `-joined per-stage renderings.
+8. `summary` L847 = ` | `-joined per-stage renderings.
 
 ### Gotchas
 - Multiple search/where stages AND-combine; only the **last** sort/fields/stats/

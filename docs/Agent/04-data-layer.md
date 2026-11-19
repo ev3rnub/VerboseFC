@@ -108,9 +108,19 @@ files on first open, so old and new files converge on one schema.
 `acknowledge_all_alerts` L614, `clear_alerts` L622.
 
 ### Duplicates
-No duplicate queries in `db.py` — it only stores `md5`/`sha256`. The Duplicates tab
-groups the scan **DataFrame** in `verboseFC.py` L587–600 (`sha256` preferred;
-fast-hash mode adds `size_bytes` to the group key).
+No duplicate queries in `db.py` — it only stores `md5`/`sha256`. Since F9 the
+grouping lives in **`src/duplicates.py`**: `find_duplicate_groups(db, scope,
+fast_hash, hash_col, limit, return_files)` runs the group-by in SQL over the
+`files` table (sha256 preferred, md5 fallback, `''`/`'ERROR'` hashes always
+skipped; fast-hash mode keys on `(hash, size_bytes)`). `scope` is an optional
+VPL `FROM/WHERE` fragment + params (`vpl_parser._build_base` output) so
+`search … | dedupe` groups only the matched set; without it the whole index is
+grouped. `check_group_copies(db, group)` is the cross-copy drift checker (F10
+watchlist will consume it): reports which stored copies are still present,
+which went missing, and which new indexed path now shares the hash — trusted
+from stored digests, no re-hashing. The Duplicates tab and the VPL `dedupe`
+report stage both read this module (one query path), so duplicate answers
+survive app restarts — they are index queries now, not scan by-products.
 
 ## 2. `indexer.py` — `FileIndexer` / `AsyncIndexer`
 
@@ -119,19 +129,24 @@ hash_md5=True, hash_sha256=True, fast_hash_mb=0.0)` L18–36.
 `_stats` keys L37–45: `total, indexed, skipped, errors, content_extracted,
 content_skipped, error_samples`.
 
-**Per-file pipeline** `_process_single_file` L129–181:
-1. `_get_file_stats` L47 — `time.ctime` strings + raw epochs.
-2. `_compute_hashes` L69–102 — 4096-byte chunks; disabled hash → `""`;
+**Per-file pipeline** `_process_single_file` (takes optional `scan_hashes` from the
+scan hash phase — reuse skips the re-read, see `01-architecture.md` pipeline note):
+1. `_get_file_stats` — `time.ctime` strings + raw epochs.
+2. Hashes: `_reusable_hashes` returns the scan-phase `(md5, sha256)` when every
+   stored hash is present and usable (no second file read; identical settings make
+   it byte-identical to a recompute, so Duplicates group keys are unchanged);
+   falls back to `_compute_hashes` — 4096-byte chunks; disabled hash → `""`;
    `fast_hash_mb>0` reads only that prefix; any read exception → `"ERROR"` for
-   enabled hashes.
-3. `extractor.categorize_file` + `get_file_type_display` (L142–143).
-4. Content gate `_should_extract_content` L117: skips ignored names
-   (`_is_ignored_name` L104: `thumbs.db`, `$desktop.ini`) and oversized files
-   (`_content_too_large` L108–115: `size_bytes > max_content_size`;
+   enabled hashes. Watchlist/incremental and standalone `index_files()` calls
+   carry no `scan_hashes` and therefore always hash on their own.
+3. `extractor.categorize_file` + `get_file_type_display`.
+4. Content gate `_should_extract_content`: skips ignored names
+   (`_is_ignored_name`: `thumbs.db`, `$desktop.ini`) and oversized files
+   (`_content_too_large`: `size_bytes > max_content_size`;
    `max_content_size = 0` disables the gate). Oversized files are indexed
-   metadata-only and counted in `content_skipped` (L154–157).
-5. `extractor.extract_content` L151 → returns the `file_data` dict L159–178.
-   Failures → `_note_error` L123 (≤5 `error_samples` of `"name: ExcType: msg"`), return `None`.
+   metadata-only and counted in `content_skipped`.
+5. `extractor.extract_content` → returns the `file_data` dict.
+   Failures → `_note_error` (≤5 `error_samples` of `"name: ExcType: msg"`), return `None`.
 
 **Batch API:**
 - `index_file(path, callback=None)` L183.

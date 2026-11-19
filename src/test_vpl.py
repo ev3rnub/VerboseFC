@@ -1,4 +1,5 @@
 """Tests for the mini VPL parser/executor."""
+import json
 import os
 import tempfile
 import time
@@ -194,6 +195,46 @@ def main():
     assert len(st2.df) == 2, st2.df  # `sourcetype <N>` is still the report form
     print("21. sourcetype/extract rm + report form ok")
 
+    # 22. dedupe (F9): DB-backed duplicate groups. Clone the A1 content to one
+    # equal-size and one bigger copy, plus a prefix-equal pair and two hashless
+    # rows, so the query path itself is exercised, not just the parser.
+    def add(path, size, content, h):
+        db.insert_file(dict(name=os.path.basename(path), full_path=path,
+                            size_bytes=size, size_human=f"{size // 1024**2} MB",
+                            md5=h[0], sha256=h[1], extension=os.path.splitext(path)[1],
+                            file_type="application/octet-stream", file_category="data",
+                            created_at_epoch=NOW, modified_at_epoch=NOW,
+                            content=content, content_preview=content[:20]))
+
+    add("/r/backups/q1-copy.pdf", 5 * 1024**2, "quarterly report 2025 revenue", ("a1", "A1"))
+    add("/r/backups/q1-back.pdf", 6 * 1024**2, "BACKUP quarterly report", ("a1", "A1"))
+    add("/r/big/prefix-a.bin", 2 * 1024**2, "x" * 80, ("f1", "F1"))
+    add("/r/big/prefix-b.bin", 3 * 1024**2, "x" * 80, ("f1", "F1"))
+    add("/r/big/err1.bin", 1024, "", ("", "ERROR"))
+    add("/r/big/err2.bin", 2048, "", ("", "ERROR"))
+
+    r = run('dedupe')
+    g = {row['hash']: (row['count'], json.loads(row['paths'])) for _, row in r.df.iterrows()}
+    assert list(r.df.columns) == ['hash', 'count', 'size', 'paths'], list(r.df.columns)
+    assert g['A1'][0] == 3 and g['A1'][1] == ["/r/backups/q1-back.pdf",
+                                             "/r/backups/q1-copy.pdf", "/r/reports/q1.pdf"]
+    assert g['F1'][0] == 2, g          # full mode keys on the hash alone: size may differ
+    assert 'ERROR' not in g and '' not in g   # unreadable/hashless rows never group
+    print("22. dedupe full-hash groups ok")
+
+    # 23. ...the same query path behind the Duplicates tab, scoped (search|dedupe),
+    # alias-named, and in fast mode where size joins the key.
+    r = run('search quarterly | dedupe')          # whole matched set is A1×3 + q2
+    assert list(r.df['count']) == [3], r.df
+    r = run('search BACKUP | dedupe')             # only ONE copy inside scope → no group
+    assert r.df.empty, r.df
+    r = run('duplicates fast')                    # alias; fast keys on (hash, size)
+    g = {row['hash']: (row['count'], json.loads(row['paths'])) for _, row in r.df.iterrows()}
+    assert g['A1'] == (2, ["/r/backups/q1-copy.pdf", "/r/reports/q1.pdf"]), g
+    assert 'F1' not in g, g                       # prefix pair split by its size gap
+    assert run('duplicates fast 1').total == 1     # N caps the group count
+    print("23. dedupe scope / alias / fast-mode ok")
+
     for bad, why in [
         ('frobnicate x', 'unknown command'),
         ('where color==red', 'unknown field'),
@@ -208,6 +249,7 @@ def main():
         ('extract rm', 'extract rm without a name'),
         ('sourcetype rm nosuch', 'unknown sourcetype name'),
         ('extract rm nosuch', 'unknown extraction name'),
+        ('dedupe rapid', 'bad dedupe mode'),
     ]:
         try:
             run(bad)
