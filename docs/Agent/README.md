@@ -22,8 +22,9 @@ backed by a single SQLite database (FTS5). All application code lives in `src/`.
 - **Database:** SQLite at `~/.verbosefc/verbosefc_index.db` (persistent mode, default)
   or `<tempdir>/verboseFC_<pid>.db` (temp mode). Schema owner: `src/db.py`.
 - **Two query engines:** the VPL pipeline language (`vpl_parser.py`, used by the
-  Search tab for *everything*) and a natural-language keyword engine
-  (`search_engine.py`, history/suggestions/fuzzy path).
+  Search tab for *everything*) and `search_engine.py`, a history/suggestions
+  substrate with a plain whole-word `search()` (its NL keyword engine was
+  retired in F2; `vpl_parser.py` owns filtering semantics).
 - **Everything UI is Streamlit**: the whole page re-executes on each interaction;
   state lives in `st.session_state` (keys catalogued in 02-ui-layer.md).
 - **Server binds `127.0.0.1`** by default via `.streamlit/config.toml`; no auth.

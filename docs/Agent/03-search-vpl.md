@@ -1,6 +1,6 @@
 # 03 — Query Engines: VPL & Keyword Search
 
-Files: `src/vpl_parser.py` (807 L), `src/search_engine.py` (732 L).
+Files: `src/vpl_parser.py` (807 L), `src/search_engine.py` (262 L).
 
 ## 1. `vpl_parser.py` — the VPL pipeline language
 
@@ -173,67 +173,33 @@ first ladder value with `span/width ≤ 40` (else 30d); then
 - No filesystem re-scan after config commands — `reindex_all()` rewrites derived
   columns only.
 
-## 2. `search_engine.py` — `SearchEngine` (keyword / natural-language path)
+## 2. `search_engine.py` — `SearchEngine` (history + suggestions substrate)
 
 The live Search tab uses this class mainly for **history**; the query itself goes
-through VPL. The class implements a separate natural-language keyword path.
+through VPL. The natural-language keyword path that used to live here
+(`parse_query`, `build_fts_query`, `build_metadata_filter`, the fuzzy-matching
+helpers, the `NEAR()` proximity helpers, the metadata-only search fallback and
+the nested `SavedSearches` class) was **retired in F2** — it was effectively
+dead: fuzzy keywords were appended *after* `build_fts_query` (info-only, never
+affected results), `paths` tokens fed no filter, and `SavedSearches` created a
+`saved_searches` table that name-collided with the richer one owned by
+`saved_searches.py` (whichever module inited first won).
 
-### Constants
-- `DATE_KEYWORDS` L21–36: `today, yesterday, last week, this week, last month,
-  this month, this year` → `(start,end)` datetimes (`last/this week` identical =
-  now−7d; `last/this month` identical = now−30d).
-- `SIZE_KEYWORDS` L39–43: `large = 100 MiB`, `small = 1 MiB`, `medium = 10 MiB`.
-- `FILE_TYPE_ALIASES` L46–59: `pdf→.pdf, word→.docx, excel→.xlsx, powerpoint→.pptx,
-  text→.txt, markdown→.md`, and bare category names `image/video/audio/code/document/archive`.
+### `search(query, limit=100, offset=0) -> (results, total, query_info)`
+Tokenizes the query into its whole words (3+ chars), joins them with spaces
+(FTS5 implicit AND) and runs one `db.search_files` MATCH; `file_id` stays
+UNINDEXED, so numeric words cannot match an id (guarded by
+`test_regressions.py`). A failing MATCH degrades to `(results=[], total=0)`
+and is logged, not swallowed. `query_info` = `{raw_query, keywords}` — the
+parsed-filter dict is gone. Date/size/file-type words act as literal text
+only; range/type filtering belongs to VPL (`where size>1mb`, `ext==…`).
 
-### Saved searches (legacy nested class)
-`SearchEngine.SavedSearches` L74 creates its own `saved_searches(id, name, query,
-filters TEXT json, created_at, is_active DEFAULT 1)` table — ⚠️ **name-collides with
-`saved_searches.py`'s richer `saved_searches` table** (different columns; whichever
-runs first wins, the other's `IF NOT EXISTS` no-ops). The UI only uses
-`SavedSearchStore` from `saved_searches.py`; this nested class is not wired in.
-Accessors L124/L130/L137/L144 lazily expose `SavedSearches`, `SearchHistory`,
-`SearchSuggestions`, `SearchFeedback`.
-
-### `parse_query(query) -> dict` L151
-Returns `{keywords, phrases, operators{and,or,not}, dates, file_types,
-size_range, paths, raw_query}`. Steps (each match removed from the working string):
-1. Quoted phrases L180.
-2. `AND w` L196, `OR w` L200, `NOT w`/` -word` L205 (`-word` only after whitespace,
-   so hyphenated words survive).
-3. Date keyword L214 → `dates`; explicit `from YYYY-MM-DD to YYYY-MM-DD` L223
-   **overwrites** it.
-4. Size words `large|small|medium` L236; numeric `>5mb`-style L250 **only if no size
-   word** (no operator ⇒ an exact band).
-5. First file-type alias L269; bare `.ext` tokens L278.
-6. Path-like tokens starting with `/` or `\` L284 → `paths` — collected but **never
-   used** by any filter.
-7. Remaining words → `keywords` (lowercased, length > 2).
-
-`build_fts_query(parsed)` L294: `"phrase"` + AND terms + `(a OR b)` + `-not` +
-keywords, space-joined (FTS5 implicit AND).
-`build_metadata_filter(parsed)` L331: min/max modified, min/max size,
-file_types split into `file_categories` vs `extensions` (L355–370).
-
-### Fuzzy & proximity
-- `_fuzzy_match_keywords` L374 (`difflib.SequenceMatcher` ≥0.8) /
-  `_apply_fuzzy_matching` L385 (vocabulary = 1000 names + 500 previews; wrapped in
-  `try/except: pass`). ⚠️ In `search()` fuzzy keywords are added **after**
-  `build_fts_query`, so they only show up in the returned info, never in the query.
-- `_parse_proximity_search` L416: `X near|around N Y` → `_build_proximity_fts_query`
-  L433 emits `NEAR(X Y, distance)`.
-
-### `search(query, limit=100, offset=0) -> (results, total, parsed)` L442
-Proximity extraction → `parse_query` → `build_fts_query` → fuzzy (info-only) →
-proximity AND-joined → metadata filter.
-- FTS path L482: `db.search_files(fts_query, limit, offset)`; any exception →
-  `([], 0)` silently.
-- **Metadata filtering happens in Python** over the returned page (size, dates,
-  category, extension); `total` becomes the post-filter count.
-- Pure-metadata fallback L520–566 (no FTS hits): one
-  `db.search_files_by_metadata` call per category/extension, concatenated and
-  deduped by `id`.
-- History recorded via `get_search_history().add(query, total)` L568 (swallowed).
+### Accessors & vocabulary
+Lazily exposes `SearchHistory` (`get_search_history`) and `SearchSuggestions`
+(`suggestions_manager`) only — the `SavedSearches` class/accessor and the
+never-called `SearchFeedback` accessor (`get_search_feedback`) were removed
+with the engine. `DATE_WORDS`/`SIZE_WORDS`/`FILE_TYPE_WORDS` are completion
+vocabulary for `get_keyword_suggestions`, not query filters.
 
 ### Result row shape
 `dict(row)` of `files` (+ `rank` on the FTS path): `id, name, full_path, size_bytes,
@@ -251,10 +217,9 @@ sourcetype, extracted_json` after `ingestion.py` has run its `ALTER`s.
   they are now distinct names and all three dynamic sources — indexed
   content, search history, and counted popular terms — are reachable.
   Branch failures are logged via the `search_engine` module logger.
-- `highlight_terms(text, terms, max_length=200)` L681 — `<mark>` snippets ±50 chars
-  around the first match (currently unused by the UI; `search_page` does its own
-  `re.sub` bolding).
-- `create_search_engine(db)` L730 factory.
+- `highlight_terms(text, terms, max_length=200)` — removed in F2 (was dead:
+  unused by the UI; `search_page` does its own `re.sub` bolding).
+- `create_search_engine(db)` factory.
 
 ### Scope corrections (for other docs)
 - Timeline bucketing and field counts live in **`vpl_parser.py`**, not here.

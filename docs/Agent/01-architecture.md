@@ -12,7 +12,7 @@ src/
 ├── search_page.py        # Search tab UI (VPL front-end)
 ├── ingestion_page.py     # Ingestion tab UI
 ├── vpl_parser.py         # VPL language: parser + SQL translation + aggregation helpers
-├── search_engine.py      # Natural-language keyword engine (history, fuzzy, metadata filters)
+├── search_engine.py      # History + suggestions substrate (plain whole-word search())
 ├── db.py                 # SearchDatabase: schema, FTS5, alerts, upsert — single schema owner
 ├── indexer.py            # FileIndexer: extract + hash + upsert pipeline (thread pool)
 ├── content_extractor.py  # ContentExtractor: text extraction + categorization
@@ -86,12 +86,13 @@ the indexer phase (stored per row). The single *walk* is the optimization —
    config stages (`index add`, `extract add`, …) mutate `IngestionStore` rules and
    re-derive rows in place. Aggregation helpers (`vpl_count`, `vpl_field_counts`,
    `vpl_timeline`) power the sidebar/timeline/statistics.
-2. **Keyword engine (`search_engine.py`)** — `parse_query` understands quotes,
-   AND/OR/NOT, date words, size words, type aliases; applies metadata filters in
-   Python over FTS rows, falls back to metadata-only search; owns history,
-   suggestions and feedback plumbing. The live Search tab calls it mainly for
-   history; the VPL path bypasses its parser. (Several of its fuzzy/suggestion
-   features are dead code — see 03 and 06.)
+2. **Substrate (`search_engine.py`)** — since F2 it parses nothing: `search()`
+   ANDs the query's raw words (3+ chars) into one FTS5 MATCH, then feeds
+   history and popular-term counting. The retired NL layer (date/size/path
+   keyword extraction, fuzzy matching, proximity `NEAR()`, metadata-only
+   fallback) never reached real results: fuzzy terms were added *after* the
+   FTS query was built and `paths` fed no filter. Filtering semantics belong
+   to VPL (`where size>1mb`, `ext==…`). See 03 and 06.
 
 ## Data ownership
 
