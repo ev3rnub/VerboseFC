@@ -81,7 +81,40 @@ class ContentExtractor:
         Returns (full_content, preview) or (None, None) if extraction fails.
         """
         ext = file_path.suffix.lower()
-        
+
+        # HTML/XML markup - strip tags (and script/style) with BeautifulSoup
+        # BEFORE the plain-text path sees them. These suffixes are also in
+        # TEXT_EXTENSIONS, and that branch used to be dispatched first, so
+        # markup files were indexed as raw tag soup and this branch was
+        # unreachable.
+        if ext in ('.html', '.htm', '.xml'):
+            content = self._get_text_from_file(file_path)
+            if not content:
+                return None, None
+            text = None
+            try:
+                import warnings
+                import bs4
+                with warnings.catch_warnings():
+                    # html.parser on real XML emits XMLParsedAsHTMLWarning;
+                    # it would print once per indexed .xml file.
+                    _warn = getattr(bs4, 'XMLParsedAsHTMLWarning', None)
+                    if _warn is not None:
+                        warnings.simplefilter('ignore', _warn)
+                    soup = bs4.BeautifulSoup(content, 'html.parser')
+                    # Remove script and style elements
+                    for script in soup(['script', 'style']):
+                        script.decompose()
+                    text = re.sub(r'\s+', ' ', soup.get_text()).strip()
+            except Exception:
+                text = None
+            if text:
+                return text, self._get_preview(text)
+            # BeautifulSoup is missing or reduced the file to nothing (all
+            # text lived in markup): fall back to raw text so the file
+            # stays searchable instead of silently becoming unsearchable.
+            return content, self._get_preview(content)
+
         # Text files - read directly
         if ext in self.TEXT_EXTENSIONS:
             content = self._get_text_from_file(file_path)
@@ -191,22 +224,6 @@ class ContentExtractor:
                 return content, self._get_preview(content)
             except Exception:
                 return None, None
-        
-        # HTML/XML files - use BeautifulSoup if available
-        if ext in {'.html', '.htm', '.xml'}:
-            try:
-                from bs4 import BeautifulSoup
-                content = self._get_text_from_file(file_path)
-                if content:
-                    soup = BeautifulSoup(content, 'html.parser')
-                    # Remove script and style elements
-                    for script in soup(['script', 'style']):
-                        script.decompose()
-                    text = soup.get_text()
-                    text = re.sub(r'\s+', ' ', text)
-                    return text, self._get_preview(text)
-            except Exception:
-                pass
         
         # Other binary files - no content extraction
         return None, None
