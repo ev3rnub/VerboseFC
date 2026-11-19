@@ -31,7 +31,7 @@ VPL_STARTS = ('search ', 'where ', 'stats ', 'sort ', 'head ', 'fields ',
               'sourcetypes', 'sourcetype ', 'fieldsummary', 'index ', 'indexes',
               'extract ', 'dedupe', 'duplicates')
 
-SELECTED_FIELDS = ['ext', 'category', 'type', 'index', 'sourcetype']  # sidebar, with value counts
+SELECTED_FIELDS = ['ext', 'category', 'type', 'index', 'sourcetype', 'tags']  # sidebar, with value counts
 INTERESTING_FIELDS = ['name', 'path', 'size', 'modified', 'created', 'md5', 'sha256',
                       'index', 'sourcetype']
 
@@ -59,7 +59,8 @@ def _highlight_terms(q: str):
                               'avg', 'min', 'max', 'contains', 'head', 'fields',
                               'stats', 'sort', 'where', 'search', 'list',
                               'sourcetypes', 'sourcetype', 'fieldsummary', 'index',
-                              'indexes', 'add', 'rm', 'remove', 'delete', 'extract'}
+                              'indexes', 'add', 'rm', 'remove', 'delete', 'extract',
+                              'tag', 'tags'}
     return [w for w in re.findall(r"[A-Za-z0-9']{3,}", q) if w.lower() not in skip]
 
 
@@ -380,12 +381,45 @@ def _events_tab(db, out: dict):
                             f"&nbsp;·&nbsp; {r.get('file_category', '')}")
                 st.caption(path or r['name'])
             with st.expander("▸"):
+                file_id = r.get('id')
+                file_tags = db.tags_for(int(file_id)) if file_id is not None else []
                 fields = {k: r.get(k) for k in
                           ('name', 'full_path', 'size_bytes', 'size_human', 'extension',
                            'file_type', 'file_category', 'created_at', 'modified_at',
                            'content_available', 'md5', 'sha256')
                           if k in df.columns}
+                if file_id is not None:
+                    fields['tags'] = ', '.join(file_tags)
                 st.json(fields)
+                if file_id is not None:
+                    # Tag chips: click a chip to detach, type in the box to
+                    # attach (comma separated). Every chip click is one
+                    # small committed write in db.py, so tag edits never
+                    # sit on the write lock long enough to starve a scan.
+                    if file_tags:
+                        chip_cols = st.columns(min(4, len(file_tags)))
+                        for ci, tg in enumerate(file_tags):
+                            with chip_cols[ci % len(chip_cols)]:
+                                if st.button(f"🏷️ {tg} ✕", key=f"tagrm_{rid}_{tg}",
+                                             width='stretch',
+                                             help=f"Remove tag “{tg}”"):
+                                    db.remove_tag(int(file_id), tg)
+                                    st.rerun()
+                    add1, add2 = st.columns([3, 1])
+                    with add1:
+                        new_tags = st.text_input(
+                            "Add tags", key=f"tagadd_{rid}",
+                            placeholder="Add tags (comma separated)…",
+                            label_visibility="collapsed")
+                    with add2:
+                        st.write("")
+                        st.write("")
+                        if st.button("🏷️ +", key=f"tagadd_btn_{rid}",
+                                     width='stretch', help="Attach the typed tags"):
+                            for tg in [t.strip() for t in (new_tags or '').split(',')
+                                       if t.strip()]:
+                                db.add_tag(int(file_id), tg)
+                            st.rerun()
                 b1, b2, b3 = st.columns(3)
                 with b1:
                     if st.button("📂 Open", key=f"ev_open_{rid}", disabled=not path):

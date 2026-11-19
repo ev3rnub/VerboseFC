@@ -12,9 +12,11 @@ Files: `src/db.py` (657 L), `src/indexer.py` (400 L), `src/content_extractor.py`
   `row_factory = sqlite3.Row`, runs `_initialize_schema()` once per thread.
   `_ensure_connection()` L238 is the same bootstrap for readers.
 - `close()` L640 closes only the calling thread's connection; `__del__` L646 swallows errors.
-- **Pragmas:** only `PRAGMA busy_timeout=10000` (L71). WAL is deliberately **not**
-  enabled (comment L72–73: default rollback journal is used for thread safety).
-  `db_stats.py` opens its own read-only connection (`timeout=10`).
+- **Pragmas:** `PRAGMA foreign_keys=ON` (set in `_connect()` on every fresh
+  connection, before any statement) and `PRAGMA busy_timeout=10000`. WAL is
+  deliberately **not** enabled (comment: default rollback journal is used for
+  thread safety). `db_stats.py` opens its own read-only connection (`timeout=10`)
+  and therefore does not enforce FKs — harmless, it only reads.
 - `get_database(db_path=None)` L655 is a **plain factory, not a singleton** — the app
   caches its own instance in `db_holder`/`st.session_state['db']`.
 
@@ -42,7 +44,12 @@ fts5(file_id UNINDEXED, preview, full_content, tokenize='porter unicode61')
 matched internal row ids (false positives).
 
 **`tags`** (L115–124): `id` PK, `file_id` FK→files ON DELETE CASCADE, `tag`,
-`created_at`, `UNIQUE(file_id, tag)`. Not used by the shipped UI.
+`created_at`, `UNIQUE(file_id, tag)`. Live since F11: tag CRUD
+(`add_tag`/`remove_tag`/`tags_for`/`search_by_tag`; tags stored trimmed +
+case-folded), Events-tab chips + the VPL `tag:`/`tag==` filter. Tag writes are
+one-statement transactions so the UI never holds the write lock long; the FK
+is *enforced* (`foreign_keys=ON`), and `delete_file`/`delete_file_by_path`
+also delete tags explicitly — file rows and their tags must leave together.
 
 **`search_history`**: `id`, `query`, `timestamp`, `result_count`, `query_type`,
 `query_hash UNIQUE`; index `idx_history_timestamp(timestamp DESC)`. Older index

@@ -3,8 +3,12 @@
 Grammar (stages joined by '|'):
 
     search <terms>            full-text terms (FTS5: "phrase", prefix*, AND/OR/NOT)
+                              inline `tag:"x"` pairs filter by tag instead of
+                              text: `search tag:"urgent"` (or bare `tag:urgent`)
     where <expr>              field filters joined by and/or, parentheses ok
                               fields: ext name path size modified created md5 sha256
+                                      tag / tags (per-file tags; `tag==x` matches
+                                      files carrying tag x; `tag!=x` excludes them)
                               ops: == != > >= < <= contains
                               values: pdf  "quarterly report"  1mb 500kb 2gb
                                       7d 24h (relative to now)  2025-01-15
@@ -12,6 +16,8 @@ Grammar (stages joined by '|'):
     head N
     fields name, size_human, modified_at
     stats count | sum(size) | avg(size) | min(size) | max(size) [as alias] by ext
+                              `by tags` groups per tag (a file with two tags
+                              counts in both groups)
 
     Introspection (report commands — summarize the index itself):
     index list                  the index db + top-level roots, with file counts
@@ -101,6 +107,13 @@ COLS = {
     'sha256': ('sha256', 'text'),
     'category': ('file_category', 'text'),
     'type': ('file_type', 'text'),
+    # 'tag' (the query name; 'tags' is its alias) is not a files column: the
+    # executor translates tag comparisons into an EXISTS against the tags
+    # table, and `stats … by tags` / the sidebar facet switch to an explicit
+    # JOIN (alias `tg`). The 'tag' value type is what routes those paths and
+    # keeps sort/stats-aggregate from treating it as a plain text column.
+    'tag': ('tg.tag', 'tag'),
+    'tags': ('tg.tag', 'tag'),
     # aliases
     'date': ('modified_at_epoch', 'epoch'),
     'time': ('modified_at_epoch', 'epoch'),
@@ -227,6 +240,44 @@ def _split_pipes(query: str) -> List[str]:
     return [p.strip() for p in parts if p.strip()]
 
 
+# `tag:"x"` / `tag:x` pairs. The `tag:` key must start a word (nothing word-
+# like or a colon directly before it), so `strategy:x` stays FTS text.
+_TAG_PAIR_RE = re.compile(
+    r"""(?<![\w:])tag:\s*(?:"([^"]*)"|'([^']*)'|([^\s]+))""", re.I)
+
+
+def _extract_tag_filters(terms: str) -> Tuple[str, List[str]]:
+    """Pull `tag:"value"` (or bare `tag:value`) pairs out of search terms.
+
+    Quote-aware like _split_pipes: a quoted run is copied verbatim, so a
+    phrase like "quarterly report" is never mangled and a literal
+    `tag:urgent` typed inside quotes stays FTS text. Returns (rest, tags)
+    where tags keeps input order and `rest` is what the FTS MATCH sees.
+    """
+    out, tags, i, n = [], [], 0, len(terms)
+    while i < n:
+        ch = terms[i]
+        if ch in '"\'':
+            j = terms.find(ch, i + 1)
+            j = n if j == -1 else j + 1
+            out.append(terms[i:j])
+            i = j
+            continue
+        m = _TAG_PAIR_RE.match(terms, i)
+        if m:
+            val = (m.group(1) if m.group(1) is not None
+                   else m.group(2) if m.group(2) is not None
+                   else m.group(3) or '').strip().strip('"\'')
+            if val:
+                tags.append(val)
+            out.append(' ')
+            i += m.end()
+            continue
+        out.append(ch)
+        i += 1
+    return ' '.join(''.join(out).split()), tags
+
+
 def _normalize_fts(terms: str) -> str:
     """Uppercase bare AND/OR/NOT outside quotes; keep everything else verbatim."""
     out, i, n = [], 0, len(terms)
@@ -339,6 +390,24 @@ class _WhereParser:
                            f"(fields: {', '.join(sorted(self.cols))})")
         col, vtype = self.cols[field]
         op = self.next()
+        if vtype == 'tag':
+            # Tag comparisons never touch a column: == / contains become an
+            # EXISTS over the tags table (a file with tag x carries tag x),
+            # != becomes its negation. Alias `tgf` avoids capture by the
+            # outer join alias `tg` when the pipeline also groups by tags.
+            if op.lower() == 'contains':
+                val = _convert_value(self.next(), 'text')
+                return ("EXISTS (SELECT 1 FROM tags tgf WHERE tgf.file_id = f.id "
+                        "AND lower(tgf.tag) LIKE ?)", (f"%{str(val).lower()}%",))
+            if op not in _OPS or _OPS[op] not in ('=', '<>'):
+                raise VplError(f"where: 'tag' compares with ==, != or contains "
+                               f"(got '{op}')")
+            val = _convert_value(self.next(), 'text')
+            if _OPS[op] == '=':
+                return ("EXISTS (SELECT 1 FROM tags tgf WHERE tgf.file_id = f.id "
+                        "AND lower(tgf.tag) = ?)", (str(val).lower(),))
+            return ("NOT EXISTS (SELECT 1 FROM tags tgf WHERE tgf.file_id = f.id "
+                    "AND lower(tgf.tag) = ?)", (str(val).lower(),))
         if op.lower() == 'contains':
             val = _convert_value(self.next(), 'text')
             return f"lower({col}) LIKE ?", (f"%{str(val).lower()}%",)
@@ -382,6 +451,8 @@ def _parse_sort(body: str, cols: Dict[str, Tuple[str, str]] = None) -> SortStage
             field, direction = field[1:], 'desc'
         if field not in cols:
             raise VplError(f"sort: unknown field '{field}' (fields: {', '.join(sorted(cols))})")
+        if cols[field][1] == 'tag':
+            raise VplError(f"sort: '{field}' is a tag field and cannot be sorted on")
         if direction not in ('asc', 'desc'):
             raise VplError(f"sort: '{direction}' is not asc/desc")
         frags.append(f"{cols[field][0]} {direction.upper()}")
@@ -422,7 +493,7 @@ def _parse_stats(body: str, cols: Dict[str, Tuple[str, str]] = None) -> StatsSta
         if func != 'count':
             if col not in cols:
                 raise VplError(f"stats: {func}() needs a numeric field (size, modified, created)")
-            if cols[col][1] == 'text':
+            if cols[col][1] in ('text', 'tag'):
                 raise VplError(f"stats: {func}({col}) — {col} is not numeric")
             sql_col = cols[col][0]
         else:
@@ -622,6 +693,17 @@ def parse_vpl(query: str, db=None) -> list:
         if parser is None:
             raise VplError(f"unknown command '{cmd}' "
                            f"(commands: {', '.join(_STAGE_PARSERS)})")
+        if cmd.lower() == 'search':
+            # `tag:"x"` pairs are tag filters wearing a search stage's
+            # clothes: pull them out, keep the rest as FTS text, and let the
+            # executor AND the tag filters in (a file must carry the tag
+            # *and* match the text).
+            rest, tags = _extract_tag_filters(body)
+            if rest.strip():
+                stages.append(_parse_search(rest))
+            for t in tags:
+                stages.append(_parse_where(f'tag == "{t}"', cols))
+            continue
         stages.append(parser(body, cols) if cmd.lower() in ('where', 'sort', 'stats')
                       else parser(body))
     if not any(isinstance(s, (SearchStage, WhereStage, StatsStage, SourcetypesStage,
@@ -639,22 +721,29 @@ class VplResult:
         self.df, self.summary, self.total = df, summary, total
 
 
-def _build_base(stages: list, ctx: _Ctx = None):
-    """Shared FROM/WHERE fragment for a pipeline's search+where stages."""
+def _build_base(stages: list, ctx: _Ctx = None, tag_join: bool = False):
+    """Shared FROM/WHERE fragment for a pipeline's search+where stages.
+
+    tag_join adds `JOIN tags tg` — used when a query groups by the `tags`
+    field (rows are then per (file, tag) pair, which is what `stats … by
+    tags` counts). Tag *filters* need no join: they arrive as self-contained
+    EXISTS subqueries (alias `tgf`) inside the where SQL.
+    """
     searches = [s.match for s in stages if isinstance(s, SearchStage)]
     wheres = [s for s in stages if isinstance(s, WhereStage)]
     where_sql = ' AND '.join(w.sql for w in wheres) or '1=1'
     params: list = [p for w in wheres for p in w.params]
     # JSON-extracted field expressions are inlined into the SQL (not bound as
     # placeholders), so they never contribute params.
-
+    joins = ' JOIN content ON f.id = content.file_id' if searches else ''
+    if tag_join:
+        joins += ' JOIN tags tg ON tg.file_id = f.id'
     if searches:
         match = ' AND '.join(f"({m})" for m in searches)
-        base = ("FROM files f JOIN content ON f.id = content.file_id "
-                "WHERE content MATCH ? AND " + where_sql)
+        base = f"FROM files f{joins} WHERE content MATCH ? AND " + where_sql
         params.insert(0, match)
     else:
-        base = "FROM files f WHERE " + where_sql
+        base = "FROM files f" + joins + " WHERE " + where_sql
     return base, tuple(params)
 
 
@@ -689,8 +778,11 @@ def vpl_field_counts(db, stages: list, field: str, limit: int = 12) -> list:
     ctx = _build_ctx(db, '')
     if field not in ctx.cols:
         raise VplError(f"field counts: unknown field '{field}'")
-    col = ctx.cols[field][0]
-    base, params = _build_base(stages, ctx)
+    col, vtype = ctx.cols[field]
+    # The `tags` facet lists individual tags, not tag sets: with the tags
+    # join every (file, tag) pair is one row, so a file tagged twice feeds
+    # two buckets and the sidebar offers one drill-down per tag.
+    base, params = _build_base(stages, ctx, tag_join=(vtype == 'tag'))
     cur = db._get_connection().cursor()
     cur.execute(f'SELECT {col} AS v, COUNT(*) AS n {base} '
                 f'GROUP BY {col} ORDER BY n DESC LIMIT ?', params + (limit,))
@@ -723,7 +815,13 @@ def vpl_timeline(db, stages: list, max_buckets: int = 40) -> list:
 
 _SUMMARY_FIELDS = ['name', 'full_path', 'extension', 'file_type', 'file_category',
                    'size_bytes', 'md5', 'sha256', 'created_at', 'modified_at',
-                   'content_available', 'index_name', 'sourcetype']
+                   'content_available', 'index_name', 'sourcetype', 'tags']
+
+# `tags` has no column to count: as a per-file scalar subquery it is the
+# file's tag list (NULL when untagged), so `distinct` reads as distinct tag
+# sets and `coverage` as the share of files carrying at least one tag.
+_SUMMARY_EXPRS = {'tags': "(SELECT group_concat(tg.tag, ',') FROM tags tg "
+                         "WHERE tg.file_id = f.id)"}
 
 
 def _human_bytes(n) -> str:
@@ -853,18 +951,24 @@ def run_vpl(db, stages: list, default_limit: int = DEFAULT_LIMIT) -> VplResult:
         cols = _SUMMARY_FIELDS[:fsum.limit]
         frags = ['COUNT(*) AS total']
         for i, c in enumerate(cols):
-            frags.append(f'COUNT(DISTINCT {c}) AS d{i}')
-            frags.append(f'COUNT({c}) AS c{i}')
+            expr = _SUMMARY_EXPRS.get(c, c)
+            frags.append(f'COUNT(DISTINCT {expr}) AS d{i}')
+            frags.append(f'COUNT({expr}) AS c{i}')
         cur.execute(f'SELECT {", ".join(frags)} {base}', tuple(params))
         row = cur.fetchone()
         total = row['total'] or 0
         rows = [{'field': c, 'distinct': row[f'd{i}'],
-                 'coverage': f"{round(row[f'c{i}'] * 100 / total)}%" if total else '0%'}
+                 'coverage': (f"{round(row[f'c{i}'] * 100 / total)}%" if total else '0%')}
                 for i, c in enumerate(cols)]
         df = pd.DataFrame(rows)
         return VplResult(df, 'fieldsummary', len(df))
 
     if stats:
+        # Grouping by tags counts (file, tag) pairs — one row per tag, so a
+        # file tagged twice lands in two buckets. That's per-tag accounting,
+        # which is what `count by tags` is for; `count by ext` stays per-file.
+        if stats.group == 'tg.tag':
+            base, params = _build_base(stages, ctx, tag_join=True)
         sql = f'SELECT {stats.select} {base}'
         if stats.group:
             sql += f' GROUP BY {stats.group} ORDER BY 2 DESC LIMIT 500'
