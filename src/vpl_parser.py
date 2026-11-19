@@ -17,11 +17,15 @@ Grammar (stages joined by '|'):
     index list                  the index db + top-level roots, with file counts
     sourcetypes [N]             distinct file types/extensions with counts (top N)
     fieldsummary [N]            available fields: distinct values + coverage %
+    dedupe [fast] [N]           duplicate groups in the matched set: hash,
+                                count, size, paths ('duplicates' is an alias;
+                                'fast' groups on first-1MB-hash + size)
 
 Example:
     search "quarterly report" not draft
     | where ext==pdf and size>1mb and modified>7d
     | sort -size | head 20 | fields name, size_human
+    search error | dedupe            duplicate groups among matched files
 """
 
 import json
@@ -32,6 +36,7 @@ from typing import Dict, List, Optional, Tuple
 
 import pandas as pd
 
+from duplicates import find_duplicate_groups
 from ingestion import DEFAULT_INDEX, IngestionStore
 
 
@@ -141,6 +146,12 @@ class SourcetypesStage:
 class FieldSummaryStage:
     def __init__(self, limit: int):
         self.limit = limit
+
+class DedupeStage:
+    """`dedupe` — group the matched set by content hash (see duplicates.py)."""
+
+    def __init__(self, fast: bool = False, limit: Optional[int] = None):
+        self.fast, self.limit = fast, limit
 
 class IndexesStage:
     pass
@@ -415,6 +426,24 @@ def _parse_fieldsummary(body: str) -> FieldSummaryStage:
     return FieldSummaryStage(_parse_limit(body, 'fieldsummary'))
 
 
+def _parse_dedupe(body: str) -> DedupeStage:
+    """`dedupe` / `dedupe fast` / `dedupe N` / `dedupe fast N`.
+
+    'fast' selects the fast-hash grouping key (first-1MB digest + size), the
+    same mode switch the Duplicates tab uses; N caps the number of groups.
+    """
+    toks = body.split()
+    if any(t.lower() == 'fast' for t in toks):
+        toks = [t for t in toks if t.lower() != 'fast']
+        fast = True
+    else:
+        fast = False
+    if len(toks) > 1 or (len(toks) == 1 and not re.fullmatch(r'\d+', toks[0])):
+        raise VplError(f"dedupe: expected 'dedupe [fast] [N]', got '{body.strip()}'")
+    limit = int(toks[0]) if toks else None
+    return DedupeStage(fast, limit)
+
+
 def _parse_index(body: str) -> IndexesStage:
     if body.strip().lower() not in ('', 'list'):
         raise VplError(f"index: expected 'index list', got 'index {body.strip()}'")
@@ -517,6 +546,7 @@ _STAGE_PARSERS = {
     'search': _parse_search, 'where': _parse_where, 'sort': _parse_sort,
     'head': _parse_head, 'fields': _parse_fields, 'stats': _parse_stats,
     'sourcetypes': _parse_sourcetypes, 'fieldsummary': _parse_fieldsummary,
+    'dedupe': _parse_dedupe, 'duplicates': _parse_dedupe,
     'index': _dispatch_index, 'indexes': _dispatch_index,
     'sourcetype': _dispatch_sourcetype,
     'extract': _dispatch_extract,
@@ -540,10 +570,10 @@ def parse_vpl(query: str, db=None) -> list:
         stages.append(parser(body, cols) if cmd.lower() in ('where', 'sort', 'stats')
                       else parser(body))
     if not any(isinstance(s, (SearchStage, WhereStage, StatsStage, SourcetypesStage,
-                              FieldSummaryStage, IndexesStage, _CONFIG_STAGES))
+                              FieldSummaryStage, DedupeStage, IndexesStage, _CONFIG_STAGES))
                for s in stages):
         raise VplError("pipeline needs at least a search, where, or report command "
-                       "(index list / sourcetypes / fieldsummary)")
+                       "(index list / sourcetypes / fieldsummary / dedupe)")
     return stages
 
 
@@ -725,6 +755,7 @@ def run_vpl(db, stages: list, default_limit: int = DEFAULT_LIMIT) -> VplResult:
     stats = next((s for s in reversed(stages) if isinstance(s, StatsStage)), None)
     styp = next((s for s in reversed(stages) if isinstance(s, SourcetypesStage)), None)
     fsum = next((s for s in reversed(stages) if isinstance(s, FieldSummaryStage)), None)
+    dedupe = next((s for s in reversed(stages) if isinstance(s, DedupeStage)), None)
     idx = next((s for s in stages if isinstance(s, IndexesStage)), None)
 
     conn = db._get_connection()
@@ -765,6 +796,22 @@ def run_vpl(db, stages: list, default_limit: int = DEFAULT_LIMIT) -> VplResult:
         cur.execute(sql, tuple(params))
         df = pd.DataFrame([dict(r) for r in cur.fetchall()])
         return VplResult(df, f"stats: {stats.select}", len(df))
+
+    if dedupe:
+        # F9: one query path with the Duplicates tab — both group through
+        # duplicates.find_duplicate_groups. Here the pipeline's own
+        # FROM/WHERE fragment (search + where stages, plus any time-range
+        # where) scopes the grouped set; a bare `dedupe` groups the whole
+        # index, like the Duplicates tab. `fast` keys on (first-1MB hash,
+        # size) instead of the full digest.
+        groups = find_duplicate_groups(
+            db, scope=(base, params), fast_hash=dedupe.fast,
+            limit=dedupe.limit if dedupe.limit is not None else DEFAULT_LIMIT)
+        df = pd.DataFrame([{'hash': g['hash'], 'count': g['count'],
+                            'size': g['size'], 'paths': json.dumps(g['paths'])}
+                           for g in groups])
+        return VplResult(df, f"dedupe{' (fast)' if dedupe.fast else ''}: "
+                             f"{len(groups)} group(s)", len(df))
 
     order = sort.order if sort else ('bm25(content) ASC' if searches else 'modified_at_epoch DESC')
     sql = f'SELECT f.* {base} ORDER BY {order} LIMIT ?'

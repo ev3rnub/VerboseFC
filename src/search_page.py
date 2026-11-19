@@ -19,7 +19,7 @@ import streamlit as st
 from file_actions import open_path, reveal_path
 from saved_searches import (TIME_RANGES, SavedSearchStore, SchedulerThread,
                             time_range_bounds)
-from vpl_parser import (ExtractAddStage, FieldSummaryStage, IndexAddStage,
+from vpl_parser import (DedupeStage, ExtractAddStage, FieldSummaryStage, IndexAddStage,
                         IndexesStage, IndexRmStage, SearchStage, SourcetypeAddStage,
                         SourcetypesStage, StatsStage, VplError, WhereStage,
                         add_time_range, parse_vpl, run_vpl, vpl_count,
@@ -27,7 +27,7 @@ from vpl_parser import (ExtractAddStage, FieldSummaryStage, IndexAddStage,
 
 VPL_STARTS = ('search ', 'where ', 'stats ', 'sort ', 'head ', 'fields ',
               'sourcetypes', 'sourcetype ', 'fieldsummary', 'index ', 'indexes',
-              'extract ')
+              'extract ', 'dedupe', 'duplicates')
 
 SELECTED_FIELDS = ['ext', 'category', 'type', 'index', 'sourcetype']  # sidebar, with value counts
 INTERESTING_FIELDS = ['name', 'path', 'size', 'modified', 'created', 'md5', 'sha256',
@@ -234,10 +234,10 @@ def _field_sidebar(db, out: dict):
 
 def _is_report(out: dict) -> bool:
     """True when the pipeline ends in a report/config command (stats,
-    sourcetypes, fieldsummary, index list, index add/rm, sourcetype add,
+    sourcetypes, fieldsummary, dedupe, index list, index add/rm, sourcetype add,
     extract add) — those return summary rows, not files."""
     return any(isinstance(s, (StatsStage, SourcetypesStage, FieldSummaryStage,
-                              IndexesStage, IndexAddStage, IndexRmStage,
+                              DedupeStage, IndexesStage, IndexAddStage, IndexRmStage,
                               SourcetypeAddStage, ExtractAddStage))
                for s in out['stages'])
 
@@ -529,7 +529,8 @@ def render_search_tab(db, search_engine, store: SavedSearchStore):
     if out is None:
         st.info("Type a query above — plain keywords or a VPL pipeline. "
                 "Example: `error | where ext==log and size>1mb | sort -size`. "
-                "Index reports: `index list`, `sourcetypes`, `fieldsummary`.")
+                "Index reports: `index list`, `sourcetypes`, `fieldsummary`, "
+                "`dedupe` (duplicate groups; `dedupe fast` keys on first-1MB hash + size).")
         st.caption(f"Indexed files: {db.get_file_count():,} · with searchable "
                    f"content: {db.get_content_count():,}")
         return

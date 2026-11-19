@@ -100,9 +100,19 @@ rollback (another connection already did it). Rows preserved; no-op afterwards.
 `acknowledge_all_alerts` L614, `clear_alerts` L622.
 
 ### Duplicates
-No duplicate queries in `db.py` — it only stores `md5`/`sha256`. The Duplicates tab
-groups the scan **DataFrame** in `verboseFC.py` L587–600 (`sha256` preferred;
-fast-hash mode adds `size_bytes` to the group key).
+No duplicate queries in `db.py` — it only stores `md5`/`sha256`. Since F9 the
+grouping lives in **`src/duplicates.py`**: `find_duplicate_groups(db, scope,
+fast_hash, hash_col, limit, return_files)` runs the group-by in SQL over the
+`files` table (sha256 preferred, md5 fallback, `''`/`'ERROR'` hashes always
+skipped; fast-hash mode keys on `(hash, size_bytes)`). `scope` is an optional
+VPL `FROM/WHERE` fragment + params (`vpl_parser._build_base` output) so
+`search … | dedupe` groups only the matched set; without it the whole index is
+grouped. `check_group_copies(db, group)` is the cross-copy drift checker (F10
+watchlist will consume it): reports which stored copies are still present,
+which went missing, and which new indexed path now shares the hash — trusted
+from stored digests, no re-hashing. The Duplicates tab and the VPL `dedupe`
+report stage both read this module (one query path), so duplicate answers
+survive app restarts — they are index queries now, not scan by-products.
 
 ## 2. `indexer.py` — `FileIndexer` / `AsyncIndexer`
 

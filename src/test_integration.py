@@ -146,7 +146,48 @@ def main():
     print("8.", msg, "| original gone:", not src.exists(), "| backup exists:", (backup / "a" / "unique.txt").exists())
     assert not src.exists() and (backup / "a" / "unique.txt").exists()
 
+    # 9. F9 cross-copy drift: duplicate groups come from the index DB, and the
+    # drift checker notices a group gaining and losing copies — without any
+    # scan, on a second database handle (what a restart or watcher pass sees).
+    from duplicates import find_duplicate_groups, check_group_copies
+    db2 = SearchDatabase(str(db_dir / "cross.db"))
+    idx2 = FileIndexer(db2, hash_md5=False, hash_sha256=True, fast_hash_mb=0)
+    idx2.index_files([p for p in root.rglob("*.txt") if p.is_file()], workers=2)
+    groups = find_duplicate_groups(db2, fast_hash=False, return_files=True)
+    assert len(groups) == 1 and groups[0]['count'] == 2, groups
+    g = groups[0]
+    drift = check_group_copies(db2, g)
+    print("9. baseline drift (expect all present):", {k: len(v) for k, v in drift.items()})
+    assert sorted(drift['present']) == sorted(g['paths'])
+    assert not drift['missing'] and not drift['new']
+
+    # a third copy lands mid-test and gets indexed -> the checker reports it NEW
+    copy3 = root / "c"
+    copy3.mkdir(exist_ok=True)
+    one_copy = copy3 / "one_copy.txt"
+    one_copy.write_text((root / "b" / "two.txt").read_text())
+    idx2.index_files([one_copy], workers=1)
+    drift2 = check_group_copies(db2, g)
+    print("9. gained a copy:", drift2)
+    assert drift2['new'] == [str(one_copy)], drift2
+    assert sorted(drift2['present']) == sorted(g['paths'])
+
+    # a stored copy disappears from disk -> the checker reports it MISSING
+    (root / "a" / "one.txt").unlink()
+    drift3 = check_group_copies(db2, g)
+    print("9. lost a copy:", drift3)
+    assert drift3['missing'] == [str(root / "a" / "one.txt")], drift3
+    assert drift3['present'] == [str(root / "b" / "two.txt")]
+
+    # restart-proof: a brand-new handle on the same file re-groups from the DB
+    db3 = SearchDatabase(str(db_dir / "cross.db"))
+    groups3 = find_duplicate_groups(db3, fast_hash=False)
+    assert len(groups3) == 1 and groups3[0]['count'] == 3, groups3  # one.txt's row
+    print("9. re-grouped from DB with no re-scan:", {g0['hash'][:8]: g0['count'] for g0 in groups3})
+
     db.close()
+    db2.close()
+    db3.close()
     shutil.rmtree(root, ignore_errors=True)
     print("ALL INTEGRATION TESTS PASSED")
 
