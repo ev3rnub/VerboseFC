@@ -1,7 +1,7 @@
 # 05 — Support Services
 
 Files: `src/scan_runner.py` (282 L), `src/watcher.py` (101 L),
-`src/saved_searches.py` (202 L), `src/scheduled_runner.py` (30 L),
+`src/saved_searches.py` (237 L), `src/scheduled_runner.py` (30 L),
 `src/file_actions.py` (105 L), `src/enhanced_features.py` (139 L),
 `src/ux_enhancements.py` (384 L), `src/db_stats.py` (141 L).
 
@@ -102,15 +102,20 @@ Methods:
   `run_vpl(self.db, stages)` → `{'result_count': res.total, 'top_rows': JSON of
   df.head(10) restricted to ('name','size_human','modified_at')}`; on any exception
   returns `{'result_count': None, 'error': str(e)}` — **failures are stored, not raised**.
-- `record_run(saved_id, outcome)` L154–163 inserts the run + updates `last_run_at`.
-- `run_due(now=None)` L165–176: runs each row where
+- `record_run(saved_id, outcome)` L187–196 inserts the run + updates `last_run_at`.
+- `run_due(now=None)` L198–209: runs each row where
   `schedule_minutes IS NOT NULL AND (last_run_at IS NULL OR last_run_at <= now − schedule_minutes*60)`; returns count.
 
-`SchedulerThread(threading.Thread)` L179–202: daemon, name `verbosefc-scheduler`,
-`interval=20.0`; `run()` L189 loops `store.run_due()`, records/clears `last_error`
-(retried next tick), then `_stop.wait(interval)` **twice** (L198–199) →
-**effective ~40 s cadence**. `stop()` L201. Started lazily by
-`search_page._ensure_scheduler`, which surfaces `last_error` as a UI warning.
+`SchedulerThread(threading.Thread)` L212–237: daemon, name `verbosefc-scheduler`;
+`run()` L222–234 loops `store.run_due()`, records/clears `last_error` (retried
+next tick), then **one** `_stop.wait(interval)` per cycle (L234) → cadence =
+the interval, exactly. `stop()` L236–237. Interval default
+`DEFAULT_SCHEDULER_INTERVAL = 20.0` L25, resolved by `load_scheduler_interval()`
+L28–46 from `[scheduler].interval_seconds` in `.streamlit/app.toml`
+(missing/bad/non-positive value → default; restart the app to apply — the cron
+path `scheduled_runner.py` runs on its own schedule and ignores this).
+`search_page._ensure_scheduler` reads it at thread start, passes it to the
+constructor, and surfaces `last_error` as a UI warning.
 
 ## `scheduled_runner.py` — headless cron entry
 

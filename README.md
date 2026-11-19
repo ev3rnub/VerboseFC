@@ -132,6 +132,11 @@ streamlit run src/verboseFC.py
 > The bundled `.streamlit/config.toml` binds the server to `127.0.0.1`. The app
 > has no login and can open/move your files, so do not expose it on the network
 > unless you mean to: `streamlit run src/verboseFC.py --server.address 0.0.0.0`.
+>
+> App-tune settings live in the sibling `.streamlit/app.toml` (read by the app
+> itself — Streamlit ignores and warns about unknown keys in `config.toml`).
+> Currently one key: `[scheduler] interval_seconds` — how often (seconds)
+> scheduled saved searches fire while the app is open (default 20; restart to apply).
 
 Then, in the browser UI:
 
