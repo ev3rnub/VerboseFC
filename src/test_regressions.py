@@ -11,6 +11,8 @@ Covers the behaviours that were broken (or unguarded) before the fixes:
   6. duplicate_mover_targets refuses to move every copy when the kept copy is
      unknown (the old duplicate tool treated "no selection" as "move all").
   7. get_all_files_meta returns listing columns without the content blob.
+  8. HTML script-only / style-only pages extract to empty text instead of
+     indexing the raw script body or CSS (requires beautifulsoup4).
 """
 
 import sys
@@ -155,6 +157,55 @@ def main():
     check('listing query omits content_preview',
           metas and 'content_preview' not in metas[0] and 'full_path' in metas[0],
           repr(sorted(metas[0])) if metas else 'no rows')
+
+    # --- 8. markup pages: script/CSS bodies must not be indexed ---------------
+    # .html/.htm/.xml also sit in TEXT_EXTENSIONS, and the plain-text branch
+    # used to win: a script-only page indexed the JavaScript body, a
+    # style-only page the CSS. A successful BeautifulSoup parse must now
+    # return the stripped text, even when it is empty.
+    try:
+        import bs4  # noqa: F401
+        have_bs4 = True
+    except ImportError:
+        have_bs4 = False
+    if have_bs4:
+        script_page = tmp / 'script_only.html'   # fixture: script-only page
+        script_page.write_text(
+            '<script>var trackerId = "MK-script-body-42"; function track(ev) {}</script>\n',
+            encoding='utf-8')
+        style_page = tmp / 'style_only.html'     # fixture: style-only page
+        style_page.write_text(
+            '<html><head><style>body { background: #fff; color: MKcssmarker; }</style></head></html>\n',
+            encoding='utf-8')
+        mixed_page = tmp / 'mixed_page.html'
+        mixed_page.write_text(
+            '<html><head><style>body{color:MKcssmarker}</style></head>'
+            '<body><p>secret sauce recipe</p><script>var x = "MKscriptbody";</script></body></html>',
+            encoding='utf-8')
+        ex2 = ContentExtractor()
+        s_content, _s_prev = ex2.extract_content(script_page)
+        y_content, _y_prev = ex2.extract_content(style_page)
+        m_content, _m_prev = ex2.extract_content(mixed_page)
+        check('script-only page extracts to whitespace-only text',
+              s_content is not None and s_content.strip() == '', repr(s_content))
+        check('style-only page extracts to whitespace-only text',
+              y_content is not None and y_content.strip() == '', repr(y_content))
+        check('markup with real text keeps it and drops script/style',
+              m_content is not None and 'secret sauce recipe' in m_content
+              and 'MKscriptbody' not in m_content and 'MKcssmarker' not in m_content,
+              repr(m_content))
+        # end-to-end: after a full index, the script body is not searchable
+        db6 = SearchDatabase(str(tmp / 'markup.db'))
+        markup_indexer = FileIndexer(db6)
+        script_id = markup_indexer.index_file(script_page)
+        stored_row = db6._get_connection().execute(
+            'SELECT full_content FROM content WHERE file_id = ?', (script_id,)).fetchone()
+        stored = stored_row[0] if stored_row else ''
+        check('indexed script-only page stores no raw script body',
+              'MK-script-body-42' not in (stored or ''), repr(stored)[:120])
+        db6.close()
+    else:
+        print('skip markup extraction checks (beautifulsoup4 not installed)')
 
     db4.close()
     db.close()

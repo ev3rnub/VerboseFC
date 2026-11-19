@@ -74,14 +74,48 @@ class ContentExtractor:
         if len(content) <= max_length:
             return content
         return content[:max_length] + "..."
-    
+
+    def _extract_markup_text(self, file_path: Path) -> Optional[Tuple[str, str]]:
+        """Reduce HTML/XML markup to visible text, or None if parsing fails.
+
+        A successful parse returns (text, preview) even when the markup
+        leaves no visible text: a script-only page extracts to "" instead of
+        indexing the JavaScript body, a style-only page instead of the CSS.
+        Returning ("", "") is the point -- the caller must NOT fall back to
+        the raw source after a parse that merely produced nothing.
+        """
+        content = self._get_text_from_file(file_path)
+        if content is None:
+            return None
+        try:
+            from bs4 import BeautifulSoup
+            soup = BeautifulSoup(content, 'html.parser')
+            # Remove script and style elements
+            for script in soup(['script', 'style']):
+                script.decompose()
+            text = soup.get_text()
+            text = re.sub(r'\s+', ' ', text).strip()
+            return text, self._get_preview(text)
+        except Exception:
+            return None
+
     def extract_content(self, file_path: Path) -> Tuple[Optional[str], Optional[str]]:
         """
         Extract text content and preview from a file.
         Returns (full_content, preview) or (None, None) if extraction fails.
         """
         ext = file_path.suffix.lower()
-        
+
+        # HTML/XML files - BeautifulSoup runs BEFORE the plain-text read:
+        # these suffixes are also in TEXT_EXTENSIONS, so the text path used
+        # to swallow them first and index the raw source (script bodies and
+        # CSS included). A successful parse now always returns the stripped
+        # text; only a read/parse failure falls through to the raw read.
+        if ext in {'.html', '.htm', '.xml'}:
+            parsed = self._extract_markup_text(file_path)
+            if parsed is not None:
+                return parsed
+
         # Text files - read directly
         if ext in self.TEXT_EXTENSIONS:
             content = self._get_text_from_file(file_path)
@@ -191,22 +225,6 @@ class ContentExtractor:
                 return content, self._get_preview(content)
             except Exception:
                 return None, None
-        
-        # HTML/XML files - use BeautifulSoup if available
-        if ext in {'.html', '.htm', '.xml'}:
-            try:
-                from bs4 import BeautifulSoup
-                content = self._get_text_from_file(file_path)
-                if content:
-                    soup = BeautifulSoup(content, 'html.parser')
-                    # Remove script and style elements
-                    for script in soup(['script', 'style']):
-                        script.decompose()
-                    text = soup.get_text()
-                    text = re.sub(r'\s+', ' ', text)
-                    return text, self._get_preview(text)
-            except Exception:
-                pass
         
         # Other binary files - no content extraction
         return None, None
