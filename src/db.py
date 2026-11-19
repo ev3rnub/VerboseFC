@@ -18,11 +18,24 @@ class SearchDatabase:
         self.db_path = db_path or ":memory:"
         self._local = threading.local()  # Thread-local storage for connections
         
+    def _connect(self) -> sqlite3.Connection:
+        """Create a thread-local connection with the pragmas every query expects.
+
+        foreign_keys=ON makes the tags FK (ON DELETE CASCADE) live: deleting a
+        file row takes its tags with it, and INSERT OR IGNORE into tags cannot
+        seed an orphan tag (the constraint error is ignored, not deferred).
+        It is a per-connection pragma, so the read-only side connections
+        (db_stats) keep their own defaults.
+        """
+        conn = sqlite3.connect(self.db_path)
+        conn.row_factory = sqlite3.Row
+        conn.execute('PRAGMA foreign_keys=ON')
+        return conn
+
     def _get_connection(self) -> sqlite3.Connection:
         """Get or create a thread-local database connection."""
         if not hasattr(self._local, 'connection') or self._local.connection is None:
-            self._local.connection = sqlite3.connect(self.db_path)
-            self._local.connection.row_factory = sqlite3.Row
+            self._local.connection = self._connect()
             self._initialize_schema()
         return self._local.connection
     
@@ -237,10 +250,7 @@ class SearchDatabase:
     
     def _ensure_connection(self):
         """Ensure we have a valid connection (for multi-threading scenarios)."""
-        if not hasattr(self._local, 'connection') or self._local.connection is None:
-            self._local.connection = sqlite3.connect(self.db_path)
-            self._local.connection.row_factory = sqlite3.Row
-            self._initialize_schema()
+        self._get_connection()  # same creation path (row_factory, pragmas, schema)
     
     def insert_file(self, file_data: Dict) -> int:
         """
@@ -380,8 +390,10 @@ class SearchDatabase:
         
         file_id = row['id']
         
-        # Delete FTS5 content first
+        # Delete FTS5 content and tags first (cascade via FK plus a belt for
+        # connections that predate the foreign_keys pragma).
         cursor.execute('DELETE FROM content WHERE file_id = ?', (file_id,))
+        cursor.execute('DELETE FROM tags WHERE file_id = ?', (file_id,))
         
         # Delete file record
         cursor.execute('DELETE FROM files WHERE id = ?', (file_id,))
@@ -535,13 +547,16 @@ class SearchDatabase:
         return cursor.fetchone()['count']
 
     def delete_file(self, file_id: int) -> bool:
-        """Delete a file record and its FTS5 content."""
+        """Delete a file record and its FTS5 content (and its tags)."""
         self._ensure_connection()
         conn = self._get_connection()
         cursor = conn.cursor()
         
-        # Delete FTS5 content first (cascading)
+        # Delete FTS5 content and tags first (FK cascade is enforced via the
+        # foreign_keys pragma, but these explicit deletes keep the purge
+        # honest on any connection that never set the pragma).
         cursor.execute('DELETE FROM content WHERE file_id = ?', (file_id,))
+        cursor.execute('DELETE FROM tags WHERE file_id = ?', (file_id,))
         
         # Delete file record
         cursor.execute('DELETE FROM files WHERE id = ?', (file_id,))
@@ -566,6 +581,103 @@ class SearchDatabase:
         
         conn.commit()
     
+    # --- Tags ---
+    #
+    # Tag writes are deliberately single-statement transactions (one INSERT or
+    # DELETE, then commit) so the UI never holds the write lock across a read:
+    # one file at a time keeps the file watcher's writer ahead in the queue
+    # instead of starving it behind a batching transaction. With
+    # foreign_keys=ON an insert against a missing file id is an error, not a
+    # quiet write — add_tag probes first and returns False instead.
+
+    @staticmethod
+    def _norm_tag(tag: str) -> str:
+        """Tags are stored trimmed and case-folded, so chip add/remove and
+        search agree on one spelling."""
+        return (tag or '').strip().lower()
+
+    def _resolve_file_id(self, path_or_id) -> Optional[int]:
+        """Accept a file id, or a full path that gets looked up."""
+        if isinstance(path_or_id, str):
+            row = self._get_connection().execute(
+                'SELECT id FROM files WHERE full_path = ?', (path_or_id,)).fetchone()
+            return row['id'] if row else None
+        return path_or_id
+
+    def add_tag(self, file_id, tag: str) -> bool:
+        """Attach a tag to a file (id or full path). True if the tag was new.
+
+        Unknown files and re-adds both report False: the existence probe
+        turns "no such file" into a plain miss (foreign_keys would raise on
+        that insert, and ON CONFLICT clauses do not paper over FK errors),
+        while UNIQUE(file_id, tag) makes the re-add a no-op.
+        """
+        file_id = self._resolve_file_id(file_id)
+        tag = self._norm_tag(tag)
+        if file_id is None or not tag:
+            return False
+        conn = self._get_connection()
+        cursor = conn.cursor()
+        if not cursor.execute('SELECT 1 FROM files WHERE id = ?', (file_id,)).fetchone():
+            return False
+        cursor.execute(
+            'INSERT OR IGNORE INTO tags (file_id, tag) VALUES (?, ?)',
+            (file_id, tag))
+        conn.commit()
+        return cursor.rowcount > 0
+
+    def remove_tag(self, file_id, tag: str) -> bool:
+        """Detach a tag from a file (id or full path). True if it was set."""
+        file_id = self._resolve_file_id(file_id)
+        tag = self._norm_tag(tag)
+        if file_id is None or not tag:
+            return False
+        conn = self._get_connection()
+        cursor = conn.cursor()
+        cursor.execute('DELETE FROM tags WHERE file_id = ? AND tag = ?',
+                       (file_id, tag))
+        conn.commit()
+        return cursor.rowcount > 0
+
+    def tags_for(self, path_or_id) -> List[str]:
+        """Tags of one file, alphabetical. Accepts a file id or a full path."""
+        self._ensure_connection()
+        file_id = self._resolve_file_id(path_or_id)
+        if file_id is None:
+            return []
+        conn = self._get_connection()
+        cursor = conn.cursor()
+        cursor.execute('SELECT tag FROM tags WHERE file_id = ? ORDER BY tag',
+                       (file_id,))
+        return [row['tag'] for row in cursor.fetchall()]
+
+    def search_by_tag(self, tag: str, limit: int = 100,
+                      offset: int = 0) -> Tuple[List[Dict], int]:
+        """Files carrying a tag (any file tagged exactly `tag`).
+
+        Returns (results, total_count) like the other search helpers; the
+        join drives off the LOWER(tag) expression the tag filter in the VPL
+        engine uses, so both entry points see the same rows.
+        """
+        self._ensure_connection()
+        tag = self._norm_tag(tag)
+        if not tag:
+            return [], 0
+        conn = self._get_connection()
+        cursor = conn.cursor()
+        cursor.execute('''
+            SELECT f.* FROM files f
+            JOIN tags t ON f.id = t.file_id
+            WHERE LOWER(t.tag) = ?
+            ORDER BY f.modified_at_epoch DESC
+            LIMIT ? OFFSET ?
+        ''', (tag, limit, offset))
+        results = [dict(row) for row in cursor.fetchall()]
+        cursor.execute(
+            'SELECT COUNT(*) as count FROM tags WHERE LOWER(tag) = ?', (tag,))
+        total = cursor.fetchone()['count']
+        return results, total
+
     # --- Watch alerts ---
 
     def add_alert(self, event_type: str, path: str, name: str, watch_path: str = None) -> int:

@@ -7,7 +7,9 @@ Files: `src/vpl_parser.py` (807 L), `src/search_engine.py` (732 L).
 The Search tab routes **every** query through this module (`search_page._to_pipeline`
 prefixes bare keywords with `search `). Grammar overview: stages separated by `|`,
 first stage must be a primary command (`search`, `where`, `stats`, `sourcetypes`,
-`fieldsummary`, `index …`, or a config command).
+`fieldsummary`, `index …`, or a config command). `tag:"x"` / `tag:x` pairs are
+scrubbed out of any search stage by `_extract_tag_filters` (quote-aware) and
+re-entered as tag filters, so the query bar accepts `tag:urgent coffee`.
 
 ### Errors
 `VplError(ValueError)` L38 — raised for *every* parse/translation failure with a
@@ -28,6 +30,7 @@ VPL name → `(sql column, value type)`:
 | `md5` / `sha256` | md5 / sha256 | text |
 | `category` | file_category | text |
 | `type` | file_type | text |
+| `tag` / `tags` | tg.tag | **tag** (`where tag==x` → `EXISTS` subquery (alias `tgf`); `stats … by tags` + the sidebar facet switch `FROM` to `JOIN tags tg`; not sortable, not aggregable) |
 | aliases | `date`/`time` → modified_at_epoch; `file`/`filename` → name | |
 
 Literal/unit regexes: `SIZE_RE` L102 (`500kb`, `1mb`, `2gb`, …), `TIME_RE` L103

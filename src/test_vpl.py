@@ -143,6 +143,30 @@ def main():
     assert roots.get('/r/reports') == 2, roots
     print("18. index list ok")
 
+    # 19. tag round-trip (F11) — CRUD, tag: filter, stats by tags, facets
+    assert db.add_tag(1, 'work') and db.add_tag(4, 'work') and db.add_tag(3, 'inbox')
+    assert not db.add_tag(1, 'work')      # UNIQUE(file_id, tag): re-add is a no-op
+    assert not db.add_tag(999, 'ghost')   # FK: a tag can never orphan onto nothing
+    assert names(run('search tag:"work"')) == ["app.log", "q1.pdf"]
+    assert names(run('search tag:work')) == ["app.log", "q1.pdf"]  # bare value too
+    assert names(run('where tag=="work"')) == ["app.log", "q1.pdf"]
+    assert names(run('search milk | where tag=="inbox"')) == ["todo.txt"]
+    assert names(run('where tag!="work" and ext==pdf')) == ["q2.pdf"]
+    assert names(run('search milk tag:inbox')) == ["todo.txt"]  # tag AND text
+    tl = vpl_timeline(db, parse_vpl('search milk tag:inbox'))  # UI calls this on base stages
+    assert tl and sum(n for _, n in tl) == 1, tl
+    r = run('stats count by tags')
+    assert dict(zip(r.df['tags'], r.df['count'])) == {'work': 2, 'inbox': 1}, r.df
+    r = run('search milk tag:inbox | stats count by tags')
+    assert dict(zip(r.df['tags'], r.df['count'])) == {'inbox': 1}, r.df
+    assert dict(vpl_field_counts(db, parse_vpl('search tag:work'), 'tags')) == {'work': 2}
+    fs = run_vpl(db, parse_vpl('fieldsummary', db))
+    trow = fs.df[fs.df['field'] == 'tags'].iloc[0]
+    assert trow['distinct'] == 2 and trow['coverage'] == '60%', fs.df.to_dict('records')
+    assert db.remove_tag(1, 'work') and not db.remove_tag(1, 'work')
+    assert names(run('search tag:"work"')) == ["app.log"]
+    print("19. tag round-trip ok")
+
     for bad, why in [
         ('frobnicate x', 'unknown command'),
         ('where color==red', 'unknown field'),
@@ -151,6 +175,8 @@ def main():
         ('head 5', 'needs search/where'),
         ('index frobnicate', 'bad index subcommand'),
         ('sourcetypes abc', 'bad limit'),
+        ('sort -tags', 'tags not sortable'),
+        ('stats sum(tags)', 'tags not numeric'),
     ]:
         try:
             run(bad)
