@@ -1,5 +1,9 @@
 # Streamlit defaults for verboseFC.
 #
+# App-specific settings (e.g. [scheduler] interval_seconds) live in the
+# sibling app.toml — Streamlit warns about and ignores unknown keys in this
+# file, so don't move app settings here.
+#
 # The app has no login and can read/move files, so it binds to this machine
 # only by default. To reach it from another device on your network, start it
 # with an explicit override and accept that anyone on that network can use it:

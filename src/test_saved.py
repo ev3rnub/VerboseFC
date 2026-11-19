@@ -4,7 +4,8 @@ import tempfile
 import time
 
 from db import SearchDatabase
-from saved_searches import SavedSearchStore, time_range_bounds
+from saved_searches import (SavedSearchStore, SchedulerThread,
+                            load_scheduler_interval, time_range_bounds)
 from vpl_parser import VplError
 from test_vpl import make_db
 
@@ -59,6 +60,47 @@ def main():
     # delete removes runs too
     store.delete(sid2)
     assert all(r['saved_id'] != sid2 for r in store.recent_runs(100))
+
+    # --- SchedulerThread cadence (F6 regression: one interval wait per cycle) ---
+    # Each due→due gap should be ~one interval; the old double-wait made
+    # every gap ≥ 2× interval, so the bound (all gaps < 2× interval) has a
+    # clean margin on a quiet CI box (gaps otherwise stay ≈1.0–1.7× interval).
+    class _TickStore:
+        def __init__(self):
+            self.gaps = []
+            self.t0 = None
+
+        def run_due(self, now=None):
+            t = time.perf_counter()
+            if self.t0 is not None:
+                self.gaps.append(t - self.t0)
+            self.t0 = t
+
+    tick = _TickStore()
+    th = SchedulerThread(tick, interval=0.2)
+    th.start()
+    time.sleep(1.5)
+    th.stop()
+    th.join(2)
+    assert not th.is_alive()
+    gaps = tick.gaps
+    assert len(gaps) >= 4, f"only {len(gaps) + 1} cycles in ~1.5 s — timers too slow to judge"
+    assert all(g < 0.4 for g in gaps), \
+        f"cycle gaps {[round(g, 3) for g in gaps]} include a ≥2× interval gap (double wait?)"
+
+    # --- [scheduler] interval_seconds resolution (bad/missing config → default) ---
+    cfg = os.path.join(tempfile.mkdtemp(prefix="vfc_cfg_"), "app.toml")
+    assert load_scheduler_interval(cfg) == 20.0  # missing file → default
+
+    def _read_cfg(text):
+        with open(cfg, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        return load_scheduler_interval(cfg)
+
+    assert _read_cfg('[scheduler]\ninterval_seconds = 5\n') == 5.0
+    assert _read_cfg('[other]\nx = 1\n') == 20.0                      # section missing
+    assert _read_cfg('[scheduler]\ninterval_seconds = 0\n') == 20.0   # non-positive
+    assert _read_cfg('[scheduler]\ninterval_seconds = "fast"\n') == 20.0  # non-numeric
 
     print("ALL SAVED-SEARCH TESTS PASSED")
 

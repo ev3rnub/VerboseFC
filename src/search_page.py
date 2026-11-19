@@ -18,7 +18,7 @@ import streamlit as st
 
 from file_actions import open_path, reveal_path
 from saved_searches import (TIME_RANGES, SavedSearchStore, SchedulerThread,
-                            time_range_bounds)
+                            load_scheduler_interval, time_range_bounds)
 from vpl_parser import (ExtractAddStage, ExtractRmStage, FieldSummaryStage,
                         IndexAddStage, IndexesStage, IndexRmStage, SearchStage,
                         SourcetypeAddStage, SourcetypeRmStage, SourcetypesStage,
@@ -72,7 +72,9 @@ def _fmt_epoch(e):
 def _ensure_scheduler(store: SavedSearchStore):
     th = st.session_state.get('sched_thread')
     if th is None or not th.is_alive():
-        th = SchedulerThread(store)
+        # Cadence is configurable via [scheduler].interval_seconds in
+        # .streamlit/app.toml (restart the app to pick up a change).
+        th = SchedulerThread(store, interval=load_scheduler_interval())
         th.start()
         st.session_state['sched_thread'] = th
     if getattr(th, 'last_error', None):
