@@ -7,6 +7,7 @@ through the VPL engine so results, drill-downs and the timeline share one
 code path.
 """
 
+import logging
 import re
 import time as _time
 from datetime import datetime
@@ -19,6 +20,7 @@ import streamlit as st
 from file_actions import open_path, reveal_path
 from saved_searches import (TIME_RANGES, SavedSearchStore, SchedulerThread,
                             time_range_bounds)
+from ux_enhancements import SearchSuggestions
 from vpl_parser import (ExtractAddStage, FieldSummaryStage, IndexAddStage,
                         IndexesStage, IndexRmStage, SearchStage, SourcetypeAddStage,
                         SourcetypesStage, StatsStage, VplError, WhereStage,
@@ -177,11 +179,59 @@ div[data-testid="stColumn"]:has(.vfc-gutter) textarea {
 """
 
 
+logger = logging.getLogger(__name__)
+
+
+def _search_terms(query: str) -> list:
+    """Typed (pre-fuzzy) search-stage terms of a pipeline query.
+
+    Only the search stage yields terms: a pipeline whose first stage starts
+    with a different VPL command filters on report keys, fields and
+    operators — not on search terms. Command/stop words are skipped exactly
+    as in ``_highlight_terms``, and only the first stage is inspected, so
+    where-clause field names never reach the popular-terms table.
+
+    Args:
+        query: raw query as typed (before ``_to_pipeline`` / fuzzy expansion)
+
+    Returns:
+        typed terms in order, before any wildcard expansion
+    """
+    head = query.strip().split('|', 1)[0].strip()
+    if head.lower().startswith(VPL_STARTS):
+        if not head.lower().startswith('search '):
+            return []
+        head = head[len('search '):]
+    return _highlight_terms(head)
+
+
+def _count_search_terms(db, query: str) -> None:
+    """Upsert the query's typed (pre-fuzzy) terms into the counted
+    popular-terms table so real Search-tab queries teach the prefix
+    suggestions. VPL pipelines bypass ``SearchEngine.search()`` (a test-only
+    helper), so this is the product's only path to ``add_popular_term``.
+
+    Best-effort: tracking must never fail the search itself; failures are
+    logged instead of swallowed so defects stay visible.
+    """
+    try:
+        terms = _search_terms(query)
+        if not terms:
+            return
+        sugg_mgr = SearchSuggestions(db)
+        for term in dict.fromkeys(terms):  # one count bump per term per query
+            sugg_mgr.add_popular_term(term)
+    except Exception:
+        logger.warning('popular-term tracking failed for %r', query,
+                       exc_info=True)
+
+
 def _execute(db, query: str, time_label: str, lo, hi) -> dict:
     stages = parse_vpl(_to_pipeline(query), db)
     stages = add_time_range(stages, lo, hi)
     t0 = _time.time()
     res = run_vpl(db, stages)
+    _count_search_terms(db, query)
     return {'df': res.df, 'total': res.total, 'exec': _time.time() - t0,
             'query': query, 'time_label': time_label, 'stages': stages,
             'terms': _highlight_terms(query)}

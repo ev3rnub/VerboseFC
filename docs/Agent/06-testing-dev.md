@@ -67,7 +67,13 @@ intended-to-survive behavior (regression-tested where noted).
 - `search_engine.py`: fixed (F1) — the `get_search_suggestions` name collision
   is gone (`suggestions_manager()` accessor + `get_keyword_suggestions()`
   completer); dynamic suggestion paths reachable, failures logged not swallowed;
-  see `test_ux.py`. Still open: `paths` collected in `parse_query` but never
+  see `test_ux.py`. Since t_3e896ff8 the popular-terms branch of
+  `get_search_suggestions_for_prefix` filters in SQL
+  (`get_popular_terms_by_prefix`, `LIKE 'prefix%'` before the count-ordered
+  LIMIT) instead of loading `get_popular_terms(10)` and filtering in Python,
+  and the VPL path (`search_page._execute` → `_count_search_terms`) records
+  typed search terms — `search()` itself stays test-only.
+  Still open: `paths` collected in `parse_query` but never
   filtered on; fuzzy keywords added after `build_fts_query` (info-only);
   nested `SavedSearches` table name-collides with `saved_searches.py`'s table
   (unused by UI).

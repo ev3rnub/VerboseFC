@@ -249,12 +249,18 @@ sourcetype, extracted_json` after `ingestion.py` has run its `ALTER`s.
   `get_search_suggestions` (the shadowing pair made the accessor unreachable
   and the `TypeError` inside `get_search_suggestions_for_prefix` invisible);
   they are now distinct names and all three dynamic sources — indexed
-  content, search history, and counted popular terms — are reachable.
+  content, search history, and counted popular terms — are reachable. The
+  popular-terms branch is SQL-filtered since task t_3e896ff8
+  (`SearchSuggestions.get_popular_terms_by_prefix`: `LIKE 'prefix%'` before
+  the count-ordered `LIMIT 10`), so a term outside the global top-10 is
+  still suggested. Terms reach the table on the product path too:
+  `search_page._execute` feeds the VPL-pipeline search stage (the pipeline
+  bypasses `SearchEngine.search()`, which remains a test-only helper).
   Branch failures are logged via the `search_engine` module logger.
-- `highlight_terms(text, terms, max_length=200)` L681 — `<mark>` snippets ±50 chars
+- `highlight_terms(text, terms, max_length=200)` L713 — `<mark>` snippets ±50 chars
   around the first match (currently unused by the UI; `search_page` does its own
   `re.sub` bolding).
-- `create_search_engine(db)` L730 factory.
+- `create_search_engine(db)` L764 factory.
 
 ### Scope corrections (for other docs)
 - Timeline bucketing and field counts live in **`vpl_parser.py`**, not here.

@@ -157,7 +157,7 @@ Docstring L1–7: Phase-3 drafts (`AdvancedSearch`, `SearchCache`,
 ## `ux_enhancements.py` — suggestions & feedback
 
 Docstring L1–6: `VisualEnhancements` removed 11/05.
-- `SearchSuggestions` L13–205: `_create_suggestions_table()` L32–49 re-declares
+- `SearchSuggestions` L13–239: `_create_suggestions_table()` L32–49 re-declares
   `search_suggestions` + `idx_suggestions_term`.
   `get_from_indexed_content(prefix, limit=10)` L51–100: two `LIKE %prefix%` queries —
   `DISTINCT name` (tagged `filename`/`content`) and `DISTINCT content_preview`
@@ -166,20 +166,25 @@ Docstring L1–6: `VisualEnhancements` removed 11/05.
   `get_suggestions(prefix)` L134–156 merges content+history, deduped by `text`.
   `add_popular_term(term, category='general')` L158–184 upserts
   (`count = count + 1` else insert `suggestion_type='popular'`);
-  `get_popular_terms(limit=10)` L186–205. Tables touched: `files`,
-  `search_history`, `search_suggestions`. `SearchEngine.search()` feeds
-  `add_popular_term` with each query's parsed keywords (search_engine.py), so
-  repeated keywords accumulate counts in `search_suggestions` (F1 fix; was
-  uncalled and the table permanently empty).
-- `SearchFeedback` L208–384 (presentation only, writes no tables):
-  `format_feedback(query, results_count, execution_time, parsed_info=None)` L222–281
+  `get_popular_terms(limit=10)` L186–205 lists the global top-N;
+  `get_popular_terms_by_prefix(prefix, limit=10)` L207–239 filters in SQL
+  (`LIKE ? ESCAPE '\'` + `ORDER BY count DESC LIMIT ?`) so prefix lookup
+  isn't capped by the global top-N. Tables touched: `files`,
+  `search_history`, `search_suggestions`. Two feeds keep `search_suggestions`
+  alive: the Search tab's VPL path (`search_page._execute` →
+  `_count_search_terms` — the product path, records the typed search-stage
+  terms) and `SearchEngine.search()` (test-only helper, records its parsed
+  keywords), so repeated terms accumulate counts (t_3e896ff8; before F1
+  nothing called `add_popular_term` and the table stayed empty).
+- `SearchFeedback` L242–418 (presentation only, writes no tables):
+  `format_feedback(query, results_count, execution_time, parsed_info=None)` L256–315
   → dict `{query, results_count, execution_time_ms, executed_at: None, suggestions,
   time_label, time_color, result_label, result_color}`; timing bands `<0.1s` "Very
-  fast", `<1.0s` "Fast", `<2.0s` "Moderate", else "Slow" (L248–259); result bands
+  fast", `<1.0s` "Fast", `<2.0s` "Moderate", else "Slow" (L282–293); result bands
   `0` "No results found", `<10` "Low results", `<100` "Good results", else "Many
-  results" (L262–273); zero results → `_get_refinement_suggestions` L283–301,
-  `>50` → `_get_narrowing_suggestions` L303–320; `_parse_query` L322–345;
-  `get_search_summary(...)` L347–384.
+  results" (L296–307); zero results → `_get_refinement_suggestions` L317–335,
+  `>50` → `_get_narrowing_suggestions` L337–354; `_parse_query` L356–379;
+  `get_search_summary(...)` L381–418.
 
 ## `db_stats.py` — Database tab stats
 

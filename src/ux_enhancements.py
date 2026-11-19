@@ -204,6 +204,40 @@ class SearchSuggestions:
         
         return [dict(row) for row in cursor.fetchall()]
 
+    def get_popular_terms_by_prefix(self, prefix: str,
+                                    limit: int = 10) -> List[Dict[str, str]]:
+        """
+        Get counted popular terms that start with ``prefix``, most-used first.
+
+        Filtering happens in SQL before the count-ordered LIMIT, so a term
+        ranked below the global top-``limit`` by count is still found while
+        its own prefix matches — unlike ``get_popular_terms`` + a Python
+        filter, where a valid term drops out once enough higher-count terms
+        with other prefixes exist.
+
+        Args:
+            prefix: Term prefix to match (LIKE prefix%; ASCII case-insensitive)
+            limit: Maximum terms to return
+
+        Returns:
+            List of term dicts with count, ordered by count descending
+        """
+        cursor = self.db._get_connection().cursor()
+
+        # Quote LIKE wildcards so a typed prefix like 'tea%' or 'a_b'
+        # matches literal characters instead of acting as a pattern.
+        pattern = prefix.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
+
+        cursor.execute('''
+            SELECT term, count, category
+            FROM search_suggestions
+            WHERE term LIKE ? ESCAPE '\\'
+            ORDER BY count DESC
+            LIMIT ?
+        ''', (pattern + '%', limit))
+
+        return [dict(row) for row in cursor.fetchall()]
+
 
 class SearchFeedback:
     """
