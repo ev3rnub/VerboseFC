@@ -73,8 +73,11 @@ intended-to-survive behavior (regression-tested where noted).
   `test_ux.py`. The F1 fix stands: `suggestions_manager()` +
   `get_keyword_suggestions()` and the dynamic suggestion paths stay
   reachable, failures logged not swallowed.
-- `verboseFC.py`: `export_results_csv`/`export_results_json` (~L230–254) and
-  `show_pdf_preview`/`show_file_preview` (~L171–189) never called.
+- `verboseFC.py`: `export_results_csv`/`export_results_json` and
+  `show_pdf_preview`/`show_file_preview` — deleted in F12 (never called). The
+  events tab's inline `str(prev)[:600]` + per-term `re.sub` dump is gone too:
+  previews now go through `search_page._page_previews`/`_match_snippet`, and
+  CSV/JSON exports through `_export_payloads` into `st.download_button`.
 - `AsyncIndexer.cancel_indexing` (cancelled a never-assigned attribute) and the
   unused `scan_runner.FULL/FAST/NONE` constants were deleted in F2.
 - `index_state` / `index_versions` / `search_cache` tables: created and cleared
