@@ -26,6 +26,7 @@ from scan_runner import ScanController, get_human_size
 from file_actions import (open_path, reveal_path, move_to_trash, backup_move,
                         duplicate_mover_targets, move_files_out)
 from watcher import FolderWatcher
+from watch_indexer import WatchIndexLoop
 from saved_searches import SavedSearchStore
 from search_page import render_search_tab
 from ingestion import IngestionStore
@@ -425,6 +426,15 @@ def main():
         indexer = st.session_state['indexer']
         search_engine = st.session_state['search_engine']
 
+    # --- Watch-loop rebind (mirrors the services rebuild above) ---
+    # A Persistent-Index or hashing change swapped the engine mid-run: a
+    # running watch loop must rebind too, or it keeps writing alert rows
+    # and index updates into the abandoned database.
+    _watch_loop = st.session_state.get('watch_loop')
+    if _watch_loop is not None and (_watch_loop.db is not db
+                                    or _watch_loop.indexer is not indexer):
+        _watch_loop.rebind(db, indexer)
+
     # --- Scan control (pause / resume / cancel) ---
     controller: Optional[ScanController] = st.session_state.get('scan_controller')
 
@@ -457,6 +467,11 @@ def main():
                         skip_unchanged=persistent_index,
                         scan_hashes=scan_hashes,
                     )
+            # Keep the watch loop off the index while this scan runs (F10):
+            # the loop's scan_active polls this holder, so a loop that started
+            # before this scan defers on the live controller — during a pause
+            # too — and drains its backlog once the scan completes or cancels.
+            st.session_state.setdefault('scan_cell', {})['ctrl'] = controller
             controller.start(root, max_depth, workers, hash_opts, index_fn)
             st.session_state['scan_controller'] = controller
             st.session_state['fast_hash_used'] = fast_hash
@@ -1019,8 +1034,19 @@ def main():
             st.session_state['watch_paths'] = []
 
         watcher = st.session_state.get('watcher')
-        if watcher is not None and not watcher.is_alive():
-            st.session_state['watcher'] = watcher = None
+        watch_loop = st.session_state.get('watch_loop')
+        if watch_loop is not None and not watch_loop.is_alive():
+            watch_loop = None
+        if watcher is not None and (not watcher.is_alive() or watch_loop is None):
+            # A dead Observer or a dead consumer makes the badge and the
+            # staleness line lie — tear the pair down so Start monitoring
+            # re-arms both instead of trusting a half-dead pipeline.
+            watcher = None
+            watch_loop = None
+        if watcher is None:
+            watch_loop = None   # an orphan loop without a watcher indexes nothing
+        st.session_state['watcher'] = watcher
+        st.session_state['watch_loop'] = watch_loop
 
         # Same native folder picker as the sidebar Base Path: browse instead
         # of typing, with the text box kept for typed paths and headless runs.
@@ -1069,19 +1095,23 @@ def main():
         # Start / stop monitoring
         if watcher is None:
             if st.button("🟢 Start monitoring", type="primary", disabled=not st.session_state['watch_paths']):
-                def on_event(event_type, path, name, watch_path):
-                    # Resolved at event time: this callback outlives the render
-                    # that created it, and the index object can be swapped when
-                    # the Persistent Index setting changes.
-                    # Failures are kept instead of swallowed, so a Watch tab
-                    # badge that never moves can actually be diagnosed.
-                    try:
-                        db_holder['db'].add_alert(event_type, path, name, watch_path)
-                    except Exception as e:
-                        errors = db_holder.setdefault('watch_errors', [])
-                        if len(errors) < 20:
-                            errors.append(f"{event_type} {path}: {type(e).__name__}: {e}")
-                watcher = FolderWatcher(on_event)
+                # Watch→index loop (F10): the Observer thread only enqueues events
+                # into a bounded queue (overflow counted + logged, never blocks the
+                # Observer); one consumer thread does the alert write plus the index
+                # effect on a debounced ~2 s settle window, and defers while a scan
+                # is in flight (running/paused/cancelling) instead of racing it.
+                # Plain dict holders (not st.session_state) because the loop's
+                # consumer thread polls these from outside the ScriptRunContext.
+                scan_cell = st.session_state.setdefault('scan_cell', {})
+                auto_idx = st.session_state.setdefault('watch_auto_index', {})
+                watch_loop = WatchIndexLoop(
+                    db, indexer,
+                    scan_active=lambda: (scan_cell.get('ctrl') is not None
+                                         and scan_cell['ctrl'].is_active()),
+                    index_enabled=lambda wp: auto_idx.get(wp, True),
+                )
+                watcher = FolderWatcher(watch_loop.handle)
+                st.session_state['watch_loop'] = watch_loop
                 st.session_state['watcher'] = watcher
                 for wp in st.session_state['watch_paths']:
                     try:
@@ -1092,25 +1122,48 @@ def main():
             st.info("Monitoring is stopped. Add folders above, then start monitoring.")
         else:
             st.success(f"🟢 Monitoring {len(watcher.watched_paths())} folder(s) in real time.")
+            if watch_loop is not None:
+                _s = watch_loop.stats()
+                st.caption(
+                    "Index refresh: "
+                    f"{_s['processed']} event(s) drained — {_s['indexed']} indexed, "
+                    f"{_s['purged']} purged, {_s['skipped_unchanged']} unchanged skips, "
+                    f"{_s['dropped']} dropped at the queue cap, {_s['errors']} error(s).")
             watch_errors = db_holder.get('watch_errors') or []
             if watch_errors:
                 st.warning(f"{len(watch_errors)} change event(s) could not be recorded "
                            "(last 20 kept). Latest: " + " | ".join(watch_errors[-3:]))
             if st.button("🔴 Stop monitoring"):
                 watcher.stop()
+                if watch_loop is not None:
+                    watch_loop.stop()
                 st.session_state['watcher'] = None
+                st.session_state['watch_loop'] = None
                 st.rerun()
 
         # Manage watched folders
         if st.session_state['watch_paths']:
             st.write("**Watched folders:**")
+            auto_idx = st.session_state.setdefault('watch_auto_index', {})
             for wp in list(st.session_state['watch_paths']):
-                c1, c2 = st.columns([5, 1])
+                c1, c2, c3 = st.columns([4, 2, 1])
                 with c1:
                     st.write(f"📁 `{wp}`")
                 with c2:
+                    # Alert-only watching stays possible per folder: watchers on
+                    # huge trees can fire thousands of events a second, so the
+                    # queue cap protects the database — this switch removes the
+                    # churn (and the index churn) for whole roots.
+                    auto_idx[wp] = st.checkbox(
+                        "Auto-index", value=True, key=f"watch_ai_{wp}",
+                        help="Also re-index changed files (not just log alerts). "
+                             "Turn off for huge/noisy trees to keep the index "
+                             "refresh quiet on this folder — alerts keep being "
+                             "logged while monitoring runs.")
+                with c3:
                     if st.button("Remove", key=f"unwatch_{wp}"):
                         st.session_state['watch_paths'].remove(wp)
+                        auto_idx.pop(wp, None)
                         if watcher:
                             for wid, w in list(watcher.watches.items()):
                                 if w['path'] == wp:
