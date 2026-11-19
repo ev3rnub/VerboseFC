@@ -166,10 +166,25 @@ class ExtractAddStage:
 # --- helpers ----------------------------------------------------------------
 
 def _split_pipes(query: str) -> List[str]:
-    """Split on '|' outside quotes."""
+    """Split on '|' outside quotes.
+
+    A quote (`"` or `'`) opens a run closed only by the next *unescaped*
+    matching quote; inside a run '|' is literal. A backslash before a quote
+    (`\\"` or `\\'`) marks that quote as literal text — it neither opens
+    nor closes a run. If the scan ends inside an unterminated run, raise
+    VplError naming the unclosed quote instead of silently swallowing the
+    rest of the pipeline.
+    """
     parts, cur, quote = [], [], None
-    for ch in query:
-        if quote:
+    i, n = 0, len(query)
+    while i < n:
+        ch = query[i]
+        # escaped quote: literal character, never a quote boundary
+        esc = ch == '\\' and i + 1 < n and query[i + 1] in '"\''
+        if esc:
+            cur.append(ch)
+            cur.append(query[i + 1])
+        elif quote:
             cur.append(ch)
             if ch == quote:
                 quote = None
@@ -181,6 +196,10 @@ def _split_pipes(query: str) -> List[str]:
             cur = []
         else:
             cur.append(ch)
+        i += 2 if esc else 1
+    if quote:
+        raise VplError(f"unclosed {quote} quote - add a closing {quote} "
+                       "or escape inner quotes with a backslash")
     parts.append(''.join(cur))
     return [p.strip() for p in parts if p.strip()]
 
