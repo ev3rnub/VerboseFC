@@ -358,7 +358,6 @@ class AsyncIndexer:
         self.db = db
         self.extractor = extractor or ContentExtractor()
         self.executor = ThreadPoolExecutor(max_workers=4)
-        self._indexing_task = None
     
     async def index_directory_async(self, root_path: str, max_depth: int = 2) -> Dict:
         """Index directory asynchronously."""
@@ -385,11 +384,6 @@ class AsyncIndexer:
             Path(file_path)
         )
         return file_id
-    
-    def cancel_indexing(self):
-        """Cancel ongoing indexing."""
-        if self._indexing_task:
-            self._indexing_task.cancel()
 
 
 # Convenience function for single-use scenarios

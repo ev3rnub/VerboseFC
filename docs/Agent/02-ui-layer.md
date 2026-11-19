@@ -9,16 +9,18 @@ All Streamlit; remember that the whole script re-runs on every interaction and
 ### Constants (L33–43)
 - `PERSISTENT_DB_PATH = Path.home()/".verbosefc"/"verbosefc_index.db"`
 - `FAST_HASH_LIMIT = 1024*1024` (1 MB)
-- `MAX_PDF_PREVIEW_BYTES = 20*1024*1024`
-- `DUP_GROUPS_SHOWN = 100`, `DISKMAP_MAX_ROWS = 2000`
+- `DUP_GROUPS_SHOWN = 100`, `DISKMAP_MAX_ROWS = 2000` (`MAX_PDF_PREVIEW_BYTES`
+  deleted in F12 with the PDF preview helper)
 
 ### Function index
-`_dup_group_key` L45 · `_clear_duplicate_keepers` L57 · `_scan_is_running` L64 ·
-`render_disk_map` L72 · `export_results_csv` L172 · `export_results_json` L177 ·
-`show_pdf_preview` L182 · `show_file_preview` L203 · `get_resolved_path` L250 ·
-`_PICKER_SNIPPET` L261 · `pick_folder_dialog` L278 · `main` L315 (entry at L1249).
-`export_results_csv/_json` and both preview helpers are **dead code** (never called
-by the live UI; CSV export happens inline in `search_page.py` / File List).
+`_dup_group_key` L41 · `_clear_duplicate_keepers` L53 · `_scan_is_running` L60 ·
+`render_disk_map` L68 · `get_resolved_path` L174 (F12 deleted the four dead
+helpers that used to sit between them: `export_results_csv`/`_json`,
+`show_pdf_preview`/`show_file_preview`) · `_PICKER_SNIPPET` L185 ·
+`pick_folder_dialog` L202 · `main` L239 (entry at L1276).
+Export and preview now live in `search_page.py`: `_export_payloads` feeds the
+CSV+JSON `st.download_button` pair beside every result table; `_page_previews`
+(with `_match_snippet`) builds the events tab's match-centred previews.
 
 ### Sidebar (L319–383, header "Settings")
 | Widget | Label / key | Default | Notes |
@@ -222,7 +224,9 @@ Constants: `VPL_STARTS` L28 (prefixes that mean "already a pipeline");
   `stages = add_time_range(parse_vpl(_to_pipeline(query), db), lo, hi)`.
   `_base_stages` L190 filters to `SearchStage|WhereStage` — used for counts,
   timeline, field counts, stats. `_highlight_terms` L54: words `[A-Za-z0-9']{3,}`
-  minus VPL commands/stopwords (used to bold previews via `re.sub`).
+  minus VPL commands/stopwords → `search_out['terms']`, which F12's
+  `_match_snippet` bolds (one combined `re.sub` pass) inside the ±50-char
+  match-centred preview window.
 - `_field_sidebar` L212: per `SELECTED_FIELDS`, `vpl_field_counts(db, stages, field,
   limit=10)` → buttons `"{value}  {n}"` (keys `drill_{field}_{value}`) whose callback
   `_append_to_query` (L195) appends ` | where {field}=="{value}"` and sets `_q_hit`.

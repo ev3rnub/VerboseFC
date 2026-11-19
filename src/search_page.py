@@ -232,6 +232,78 @@ def _field_sidebar(db, out: dict):
 
 # --- events ------------------------------------------------------------------
 
+PREVIEW_RADIUS = 50   # half-width of the events-tab preview window (F12)
+
+
+def _match_snippet(text, terms, radius=PREVIEW_RADIUS):
+    """Return a one-line preview of `text` centred on the first hit of any
+    term in `terms` ('' when there is nothing to centre on).
+
+    Ported and unified in F12 from two retired copies of this logic: the
+    ±50-char window + bolding of `SearchEngine.highlight_terms` (deleted in
+    F2 when the keyword engine was retired — it emitted `<mark>` tags, which
+    `st.caption` escapes anyway) and the events tab's inline `str(prev)[:600]`
+    + per-term `re.sub` dump. Bolding now runs as ONE combined-pattern sub,
+    so a term occurring inside another term's bold tags can no longer get
+    double-bolded (`and` + `band`), and markdown `**…**` actually renders.
+    A query whose terms appear nowhere in the file gets no preview — a head
+    dump told you nothing about where the file matched.
+    """
+    if not text or not terms:
+        return ''
+    rx = re.compile('|'.join(re.escape(t) for t in terms), re.IGNORECASE)
+    m = rx.search(text)
+    if not m:
+        return ''
+    start = max(0, m.start() - radius)
+    end = min(len(text), m.end() + radius)
+    snippet = text[start:end]
+    if start > 0:
+        snippet = '…' + snippet
+    if end < len(text):
+        snippet = snippet + '…'
+    return rx.sub(lambda m: f'**{m.group(0)}**', snippet)
+
+
+def _page_previews(db, page_df, terms):
+    """Match-centred, term-bolded snippet for every row of a result page.
+
+    Fed from `content.full_content` (the stored `content_preview` column held
+    only the file's first 500 chars, so a match further down was invisible).
+    `file_id` is UNINDEXED in the FTS5 `content` table, so the whole page is
+    fetched with ONE `IN (…)` lookup per render rather than one scan per row.
+    Returns ''-rows when content is unreachable: a `| fields …` projection
+    that dropped `id`, a db stand-in without a sqlite handle, or a failed
+    lookup — the page renders without previews instead of crashing.
+    """
+    if not len(page_df) or 'id' not in page_df.columns:
+        return [''] * len(page_df)
+    conn = getattr(db, '_get_connection', lambda: None)()
+    if conn is None:
+        return [''] * len(page_df)
+    ids = [int(i) for i in page_df['id'] if pd.notna(i)]
+    try:
+        marks = ', '.join('?' * len(ids))
+        rows = conn.execute('SELECT file_id, full_content FROM content '
+                            f'WHERE file_id IN ({marks})', ids).fetchall()
+        by_id = {r[0]: (r[1] or '') for r in rows}
+    except Exception:
+        by_id = {}
+    return [_match_snippet(by_id.get(int(i), ''), terms) if pd.notna(i) else ''
+            for i in page_df['id']]
+
+
+def _export_payloads(df):
+    """(csv, json) bytes for the same result rows.
+
+    `orient='records'` makes the JSON file the same row set as the CSV (one
+    object per row, NaN -> null), so the export pair beside every result
+    table always downloads the same rows (asserted in test_regressions).
+    """
+    return (df.to_csv(index=False).encode('utf-8'),
+            df.to_json(orient='records', indent=2).encode('utf-8'))
+
+
 def _is_report(out: dict) -> bool:
     """True when the pipeline ends in a report/config command (stats,
     sourcetypes, fieldsummary, index list, index add/rm, sourcetype add,
@@ -249,11 +321,17 @@ def _events_tab(db, out: dict):
         st.write("No matches.")
         return
 
+    csv_b, json_b = _export_payloads(df)
+
     if _is_report(out):
         st.dataframe(df, width='stretch', hide_index=True)
-        st.download_button("⬇️ CSV", df.to_csv(index=False).encode('utf-8'),
-                           "vpl_report.csv", "text/csv", key="ev_csv",
-                           width='stretch')
+        r1, r2 = st.columns(2)
+        with r1:
+            st.download_button("⬇️ CSV", csv_b, "vpl_report.csv", "text/csv",
+                               key="ev_csv", width='stretch')
+        with r2:
+            st.download_button("⬇️ JSON", json_b, "vpl_report.json",
+                               "application/json", key="ev_json", width='stretch')
         return
 
     c1, c2, c3 = st.columns([1, 1, 3])
@@ -263,13 +341,22 @@ def _events_tab(db, out: dict):
         pages = max(1, -(-total // per_page))
         page = st.number_input("Page", 1, pages, 1, key="ev_page")
     with c3:
-        st.write("")
-        st.write("")
-        st.download_button("⬇️ CSV", df.to_csv(index=False).encode('utf-8'),
-                           "search_results.csv", "text/csv", key="ev_csv",
-                           width='stretch')
+        # Alignment spacers keep the exports on the pager row's baseline;
+        # one column per format (F12 added the JSON twin next to the CSV).
+        e1, e2 = st.columns(2)
+        with e1:
+            st.write("")
+            st.write("")
+            st.download_button("⬇️ CSV", csv_b, "search_results.csv", "text/csv",
+                               key="ev_csv", width='stretch')
+        with e2:
+            st.write("")
+            st.write("")
+            st.download_button("⬇️ JSON", json_b, "search_results.json",
+                               "application/json", key="ev_json", width='stretch')
 
     page_df = df.iloc[(page - 1) * per_page: page * per_page]
+    previews = _page_previews(db, page_df, out['terms'])
     st.caption(f"{(page - 1) * per_page + 1}-{(page - 1) * per_page + len(page_df)} "
                f"of {total}")
 
@@ -313,12 +400,12 @@ def _events_tab(db, out: dict):
                         st.session_state['search_out']['df'] = \
                             out['df'][out['df']['full_path'] != path]
                         st.rerun()
-                prev = r.get('content_preview')
-                if prev:
-                    text = str(prev)[:600]
-                    for term in out['terms']:
-                        text = re.sub(f"({re.escape(term)})", r"**\1**", text, flags=re.I)
-                    st.caption(text)
+                # F12: preview centred on the first term hit in the file's
+                # FULL stored content (`_page_previews` -> `_match_snippet`),
+                # with every occurrence in the window bolded. '' when there is
+                # no content row or the terms occur nowhere in it.
+                if previews[i]:
+                    st.caption(previews[i])
 
 
 # --- statistics & visualization ----------------------------------------------

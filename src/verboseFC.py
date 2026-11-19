@@ -3,18 +3,15 @@ import sys
 import subprocess
 import time
 import hashlib
-import json
-import base64
 import tempfile
 from collections import defaultdict
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import List, Dict, Optional
+from typing import Dict, Optional
 
 import pandas as pd
 import plotly.express as px
 import streamlit as st
-import streamlit.components.v1 as components
 
 from content_extractor import ContentExtractor
 from db import SearchDatabase
@@ -34,7 +31,6 @@ from ingestion_page import render_ingestion_tab
 
 PERSISTENT_DB_PATH = Path.home() / ".verbosefc" / "verbosefc_index.db"
 FAST_HASH_LIMIT = 1024 * 1024  # first 1 MB when fast hashing is enabled
-MAX_PDF_PREVIEW_BYTES = 20 * 1024 * 1024
 # How many duplicate groups the Duplicates tab renders and acts on in one pass.
 DUP_GROUPS_SHOWN = 100
 
@@ -169,83 +165,11 @@ def render_disk_map(sdf: pd.DataFrame) -> None:
 
 # --- Utility Functions ---
 
-def export_results_csv(results: List[Dict]) -> bytes:
-    """Export search results as CSV."""
-    df = pd.DataFrame(results)
-    return df.to_csv(index=False).encode('utf-8')
-
-def export_results_json(results: List[Dict]) -> bytes:
-    """Export search results as JSON."""
-    json_data = json.dumps(results, indent=2, default=str).encode('utf-8')
-    return json_data
-
-def show_pdf_preview(file_path: str):
-    """Embed a PDF preview inline (base64 data URI, capped at 20 MB)."""
-    try:
-        size = os.path.getsize(file_path)
-    except OSError:
-        st.warning("PDF not found on disk.")
-        return
-    if size > MAX_PDF_PREVIEW_BYTES:
-        st.info(f"PDF is {get_human_size(size)} — preview limited to {get_human_size(MAX_PDF_PREVIEW_BYTES)}.")
-        return
-    try:
-        with open(file_path, "rb") as f:
-            b64 = base64.b64encode(f.read()).decode()
-    except OSError as e:
-        st.error(f"Could not read PDF: {e}")
-        return
-    components.html(
-        f'<iframe src="data:application/pdf;base64,{b64}" width="100%" height="650px" style="border:0"></iframe>',
-        height=660
-    )
-
-def show_file_preview(file_data: Dict):
-    """Display file content preview (text with syntax highlighting, PDF inline)."""
-    st.subheader(f"📄 Preview: {file_data['name']}")
-
-    # PDF: inline embedded preview when the file is still on disk
-    full_path = file_data.get('full_path', '')
-    if full_path and full_path.lower().endswith('.pdf') and os.path.exists(full_path):
-        show_pdf_preview(full_path)
-
-    if file_data.get('content'):
-        # Show full content with syntax highlighting
-        content = file_data['content']
-        if len(content) > 10000:
-            content = content[:10000] + "\n\n... [Content truncated]"
-
-        # Syntax highlighting based on file type
-        extension = file_data.get('extension', '')
-        language_map = {
-            '.py': 'python', '.js': 'javascript', '.ts': 'typescript',
-            '.java': 'java', '.cpp': 'cpp', '.c': 'c', '.h': 'c',
-            '.cs': 'csharp', '.go': 'go', '.rs': 'rust', '.php': 'php',
-            '.rb': 'ruby', '.swift': 'swift', '.kt': 'kotlin', '.sql': 'sql',
-            '.sh': 'bash', '.bash': 'bash', '.yml': 'yaml', '.yaml': 'yaml',
-            '.toml': 'toml', '.ini': 'ini', '.cfg': 'ini', '.conf': 'ini',
-            '.html': 'html', '.htm': 'html', '.xml': 'xml', '.json': 'json',
-            '.md': 'markdown'
-        }
-        language = language_map.get(extension, None)
-
-        if language:
-            st.code(content, language=language)
-        else:
-            st.text(content)
-    elif not (full_path and full_path.lower().endswith('.pdf')):
-        st.info("Content not available for preview")
-
-    # Add download button
-    if file_data.get('content'):
-        csv = file_data['content'].encode('utf-8')
-        file_id = file_data.get('id', 'file')
-        st.download_button(
-            "Download Content",
-            csv,
-            f"content_{file_id}.txt",
-            "text/plain"
-        )
+# (F12 removed four dead helpers that used to live here: export_results_csv,
+# export_results_json, show_pdf_preview, show_file_preview. They were never
+# called; the Search tab builds its own CSV/JSON export payloads via
+# `search_page._export_payloads` and previews file content through
+# `search_page._page_previews`.)
 
 def get_resolved_path(path_str: str) -> Path:
     """Resolve a path string, handling ~ and relative paths."""

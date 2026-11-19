@@ -64,18 +64,24 @@ intended-to-survive behavior (regression-tested where noted).
 ### Dead / unreachable code (candidates for cleanup, harmless today)
 - `content_extractor.py`: BeautifulSoup branch for `.html/.htm/.xml` L196–209 —
   `TEXT_EXTENSIONS` (branch 1) returns first.
-- `search_engine.py`: name collision `get_search_suggestions` L578 shadows the
-  lazy accessor L137 → dynamic suggestion paths are dead (`TypeError` swallowed);
-  `paths` collected in `parse_query` but never filtered on; fuzzy keywords added
-  after `build_fts_query` (info-only); nested `SavedSearches` table name-collides
-  with `saved_searches.py`'s table (unused by UI).
-- `verboseFC.py`: `export_results_csv`/`export_results_json` (~L230–254) and
-  `show_pdf_preview`/`show_file_preview` (~L171–189) never called.
-- `AsyncIndexer.cancel_indexing` cancels a never-assigned attribute (no-op);
-  `scan_runner.FULL/FAST/NONE` constants unused by the UI.
+- `search_engine.py`: retired (F2) — the whole NL keyword path was deleted:
+  `parse_query`/`build_fts_query`/`build_metadata_filter`, fuzzy matching,
+  proximity `NEAR()` handling, the metadata-only fallback (`search_files_by_metadata`
+  removed from `db.py` too) and the nested `SavedSearches` class (its
+  `saved_searches` table name-collided with `saved_searches.py`'s). `search()`
+  is now a plain whole-word FTS MATCH whose keyword counting is guarded by
+  `test_ux.py`. The F1 fix stands: `suggestions_manager()` +
+  `get_keyword_suggestions()` and the dynamic suggestion paths stay
+  reachable, failures logged not swallowed.
+- `verboseFC.py`: `export_results_csv`/`export_results_json` and
+  `show_pdf_preview`/`show_file_preview` — deleted in F12 (never called). The
+  events tab's inline `str(prev)[:600]` + per-term `re.sub` dump is gone too:
+  previews now go through `search_page._page_previews`/`_match_snippet`, and
+  CSV/JSON exports through `_export_payloads` into `st.download_button`.
+- `AsyncIndexer.cancel_indexing` (cancelled a never-assigned attribute) and the
+  unused `scan_runner.FULL/FAST/NONE` constants were deleted in F2.
 - `index_state` / `index_versions` / `search_cache` tables: created and cleared
   but never written.
-- Nothing calls `SearchSuggestions.add_popular_term` → popular-terms table stays empty.
 
 ### UI-layer notes (see 02-ui-layer.md)
 - Tab variables `main_tab5`/`main_tab6` are assigned in inverted order vs.

@@ -10,7 +10,7 @@ Files: `src/scan_runner.py` (282 L), `src/watcher.py` (101 L),
 - Module constants: `SKIP_NAMES = {"thumbs.db","$desktop.ini",".ds_store"}` L15;
   `SKIP_DIRS = {".trash","$recycle.bin","system volume information"}` L17 — never
   descended (trash can be network-backed and hang). Hash-mode constants
-  `FULL/FAST/NONE` L20–22 are **unused by the UI** — the app passes explicit
+  `FULL/FAST/NONE` are **removed** (they were unused by the UI) — the app passes explicit
   `{'md5': bool, 'sha256': bool, 'fast_limit': int|None}` with `fast_limit =
   1024*1024` (`verboseFC.py` L35, L439).
 - `get_human_size(size)` L25.
@@ -167,8 +167,10 @@ Docstring L1–6: `VisualEnhancements` removed 11/05.
   `add_popular_term(term, category='general')` L158–184 upserts
   (`count = count + 1` else insert `suggestion_type='popular'`);
   `get_popular_terms(limit=10)` L186–205. Tables touched: `files`,
-  `search_history`, `search_suggestions`. ⚠️ Nothing in the shipped UI calls
-  `add_popular_term`, so the popular-terms table stays empty.
+  `search_history`, `search_suggestions`.  `SearchEngine.search()` feeds `add_popular_term` with each query's keywords —
+  raw whole words since F2 (search_engine.py), so
+  repeated keywords accumulate counts in `search_suggestions` (F1 fix; was
+  uncalled and the table permanently empty).
 - `SearchFeedback` L208–384 (presentation only, writes no tables):
   `format_feedback(query, results_count, execution_time, parsed_info=None)` L222–281
   → dict `{query, results_count, execution_time_ms, executed_at: None, suggestions,

@@ -16,11 +16,6 @@ SKIP_NAMES = {"thumbs.db", "$desktop.ini", ".ds_store"}
 # Directories never descended into (recycle bins / trash — can be network-backed and hang)
 SKIP_DIRS = {".trash", "$recycle.bin", "system volume information"}
 
-# Hashing modes
-FULL = "full"
-FAST = "fast"
-NONE = "none"
-
 
 def get_human_size(size: int) -> str:
     """Converts bytes into human-readable string."""

@@ -11,8 +11,15 @@ Covers the behaviours that were broken (or unguarded) before the fixes:
   6. duplicate_mover_targets refuses to move every copy when the kept copy is
      unknown (the old duplicate tool treated "no selection" as "move all").
   7. get_all_files_meta returns listing columns without the content blob.
+  8. The events-tab preview is a ±50-char window centred on the first term hit,
+     read from the FULL stored content (F12) — not a head-truncated dump.
+  9. The CSV and JSON exports beside a result page carry the same rows, and the
+     four dead export/preview helpers in verboseFC.py stay deleted (F12).
 """
 
+import csv
+import io
+import json
 import sys
 import tempfile
 import zipfile
@@ -156,6 +163,50 @@ def main():
           metas and 'content_preview' not in metas[0] and 'full_path' in metas[0],
           repr(sorted(metas[0])) if metas else 'no rows')
 
+    # --- 8. match-centred previews (F12) --------------------------------------
+    from search_page import _export_payloads, _match_snippet, _page_previews
+    from vpl_parser import parse_vpl, run_vpl
+
+    text8 = 'a' * 200 + ' needle here' + 'b' * 300
+    win8 = text8[151:257].replace('needle', '**needle**')
+    check('preview window is ±50 chars centred on the first hit',
+          _match_snippet(text8, ['needle']) == '…' + win8 + '…',
+          repr(_match_snippet(text8, ['needle'])[:48]))
+    check('no hit -> no preview', _match_snippet(text8, ['milk']) == '')
+    check('empty text or terms -> no preview',
+          _match_snippet(text8, []) == '' and _match_snippet('', ['needle']) == '')
+
+    # End to end through the pipeline: memo.txt keeps `kettle` at char 630,
+    # past the stored preview's head, where the old events tab could not show it.
+    memo = tmp / 'memo.txt'
+    memo.write_text('filler ' * 90 + 'kettle' + ' filler' * 90, encoding='utf-8')
+    db6 = SearchDatabase(str(tmp / 'preview.db'))
+    FileIndexer(db6).index_file(memo)
+    res8 = run_vpl(db6, parse_vpl('search kettle'))
+    memo_text = memo.read_text(encoding='utf-8')
+    p8 = memo_text.find('kettle')
+    want8 = ('…' + memo_text[p8 - 50:p8 + 56].replace('kettle', '**kettle**') + '…')
+    snips8 = _page_previews(db6, res8.df, ['kettle'])
+    check('page previews read full content and centre on the match',
+          len(snips8) == len(res8.df) and snips8[0] == want8, repr(snips8)[:110])
+    res9 = run_vpl(db6, parse_vpl('search kettle | fields name'))
+    check('projection without `id` degrades to empty previews',
+          _page_previews(db6, res9.df, ['kettle']) == [''] * len(res9.df))
+
+    # --- 9. one row set for both export formats (F12) -------------------------
+    csv_b, json_b = _export_payloads(res8.df)
+    n_csv = len(list(csv.reader(io.StringIO(csv_b.decode('utf-8'))))) - 1
+    n_json = len(json.loads(json_b.decode('utf-8')))
+    check('JSON export carries the same rows as the CSV export',
+          n_json == n_csv == len(res8.df),
+          f'{n_json} json vs {n_csv} csv vs {len(res8.df)} df')
+    src8 = (Path(__file__).resolve().parent / 'verboseFC.py').read_text(encoding='utf-8')
+    check('dead export/preview helpers stay gone from verboseFC',
+          not any(f'def {n}' in src8 for n in ('export_results_csv', 'export_results_json',
+                                                'show_pdf_preview', 'show_file_preview')),
+          'a dead helper survived in verboseFC.py')
+
+    db6.close()
     db4.close()
     db.close()
 

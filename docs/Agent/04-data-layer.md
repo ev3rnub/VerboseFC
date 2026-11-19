@@ -139,10 +139,10 @@ content_skipped, error_samples`.
   `progress_callback(i, total, str(path))` L334.
 - `get_stats()` L338; `refresh_index` L342 = `db.clear_all()` + `index_directory`.
 
-**`AsyncIndexer`** L354 — asyncio wrapper with its own `ThreadPoolExecutor(4)`;
-each `index_directory_async`/`index_file_async` constructs a **new** `FileIndexer`;
-`cancel_indexing()` L389 cancels `self._indexing_task`, which is never assigned
-(dead code). Not used by the Streamlit app. `create_indexer(db_path=None, …)` L396 factory.
+**`AsyncIndexer`** — asyncio wrapper with its own `ThreadPoolExecutor(4)`;
+each `index_directory_async`/`index_file_async` constructs a **new** `FileIndexer`.
+`cancel_indexing()` (which cancelled a never-assigned `self._indexing_task` —
+dead code) was removed in F2. Not used by the Streamlit app. `create_indexer(db_path=None, …)` factory.
 
 ## 3. `content_extractor.py` — `ContentExtractor`
 
