@@ -173,6 +173,8 @@ src/
 ├── test_ingestion.py     # Ingestion (indexes/sourcetypes/extractions) tests
 ├── test_saved.py         # Saved/scheduled search tests
 ├── test_gutter.py        # Search query-bar line-number gutter test
+├── test_dupe_checker.py  # F9 duplicate-group + cross-copy checker tests
+├── test_watch_loop.py    # F10 watch-to-index loop tests (happy + burst paths)
 └── requirements.txt
 ```
 
@@ -210,16 +212,25 @@ src/
 
 ## Running the tests
 
-The suites are plain scripts (no pytest needed). From `src/`:
+Twelve suites in `src/`, each runnable **two ways**: as a plain script (own
+process, unchanged behavior) or collected by pytest through a `test_script()`
+wrapper. One-command runner from the repo root:
 
 ```bash
-python test_walk.py           # directory walk, depth limits, pruning
-python test_vpl.py            # VPL parser + SQL translation
-python test_ingestion.py      # indexes, sourcetypes, field extractions
-python test_saved.py          # saved & scheduled searches
-python test_gutter.py         # search query-bar line gutter
-python test_integration.py    # end-to-end: index → search → duplicates
-python test_regressions.py    # size caps, FTS migration, duplicate keeper guard
-python test_fileops.py        # batch move/delete of selected files + index-row purge
+bash run_tests.sh              # every src/test_*.py as a plain script,
+                               # fresh interpreter per file, fail-fast
+bash run_tests.sh --pytest     # the same suites via `python -m pytest src/`
+                               # (single process; needs pytest installed)
 ```
+
+or per file / per collection:
+
+```bash
+cd src && python test_vpl.py   # plain-script mode still works per file
+python -m pytest src/ -q       # from the repo root, one process
+```
+
+`run_tests.sh` picks the first `python3.13`/`python3.14`/`python3` that has
+pandas+streamlit+plotly — override with `PYTHON=<exe> bash run_tests.sh`.
+
 - Open/Reveal launch native apps on the machine running the Streamlit server (fine for local use; not over a remote browser).

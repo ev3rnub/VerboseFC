@@ -112,5 +112,20 @@ def main():
     return 0
 
 
+def run():
+    """F14 harness wrapper: ONE call-through point for this suite.
+
+    main() prints the FAILURES list itself and returns 1 when there are
+    any; asserting on its return code makes `python -m pytest src/` fail
+    on a suite that failed, exactly like the plain-script path.
+    """
+    failed = main()
+    assert not failed, f"{len(FAILURES)} check(s) failed: {FAILURES}"
+
+
+def test_script():
+    run()
+
+
 if __name__ == '__main__':
     sys.exit(main())

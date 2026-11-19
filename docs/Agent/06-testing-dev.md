@@ -20,9 +20,23 @@
 
 ## 2. Test suite
 
-All nine test files are **plain scripts, not pytest**: run `python test_<name>.py`
-from `src/` (they rely on same-directory imports); success prints `OK` / check
-lines, failures raise or `sys.exit(1)`. No test framework dependency.
+Twelve test files in `src/`, all **dual-mode**: each suite's checks live in a
+`main()` reached through a `def run(): ...` wrapper + `if __name__ ==
+"__main__"` guard, and a `test_script()` wrapper calls the same `run()` — so
+every file runs BOTH as a plain script (`cd src && python test_vpl.py` —
+unchanged behavior; failures raise or `sys.exit(1)`) AND under
+`python -m pytest src/` (collected via the wrapper). The root `conftest.py`
+keeps same-dir imports working (adds `src/` to `sys.path`) and repairs the
+multiprocessing main-module state that the Streamlit `AppTest` suite
+(`test_gutter.py`) leaves behind — without that heal, a single-process
+`pytest src/` run poisons `ScanController`'s hash `ProcessPoolExecutor` for
+every suite that follows (spawn workers re-import the deleted temp
+`test_gutter` app script as `__main__` and die with `BrokenProcessPool`).
+
+One-command runners, from the repo root: `bash run_tests.sh` (each file as a
+plain script in a fresh interpreter, fail-fast) or `bash run_tests.sh
+--pytest` (one `python -m pytest src/` process; needs pytest). `PYTHON=<exe>`
+overrides the interpreter pick.
 
 | File | Covers |
 |---|---|
@@ -35,7 +49,14 @@ lines, failures raise or `sys.exit(1)`. No test framework dependency.
 | `test_integration.py` (121 L) | End-to-end smoke: `ScanController` + `FileIndexer.index_files(skip_unchanged=True)` single walk (4 files, one sha256 duplicate group, md5 disabled → empty); re-scan `skipped=4/indexed=0`; fast hashing (`fast_limit=1024`); cancel mid-scan → partial results + status `cancelled`; pause/resume completes 600 files; `add_alert`/`acknowledge_all_alerts`; `FolderWatcher` fires a `created` event; `backup_move` mirrors relative path and deletes the original. |
 | `test_regressions.py` | The 11/05 fixes + F-wave additions, numbered `check()` sections (exit 1 on failure): numeric query can't match `file_id` (UNINDEXED); legacy FTS table rebuilt in place (rows kept, false positive gone); content size cap enforced (`content_available==0`, `content_skipped==1`); archive member count cap (`MAX_ARCHIVE_ENTRIES`) + per-member read cap (`ARCHIVE_MEMBER_READ_BYTES`); single-file text read bounded at `MAX_CONTENT_CHARS` even with `max_content_size=0`; `duplicate_mover_targets` refuses to move everything without a valid keeper; `get_all_files_meta` omits `content_preview`; match-centred previews + CSV/JSON export parity (F12); HTML/XML routed through BeautifulSoup before the plain-text path (F3: script/style stripped when bs4 present, raw-text fallback otherwise; oversized/malformed markup degrades to a valid contract tuple); legacy-shaped file migrated on reopen (F7: reserved tables dropped, `category`→`query_type` renamed, rows kept) and `db_stats` renders on old and new files. |
 | `test_fileops.py` (116 L) | `file_actions.move_files_out` batch mover: mirrored backup paths, missing files reported instead of moved, one unreadable file does not abort the batch, empty backup destination refuses to move, Trash action guarded where send2trash is available; plus `db.delete_file_by_path` — the index-row purge the File List applies to moved files. |
-Eight files total; the table above covers all of them.
+Twelve files total: the engine suites listed above plus `test_ux.py`
+(suggestions/feedback regression guards) and the two harness coverage suites
+for F-wave features — `test_dupe_checker.py` (F9 `duplicates.py`: group keys,
+full-vs-fast mode, md5 fallback, scoped-singleton exclusion, cross-copy drift
+present/missing/new) and `test_watch_loop.py` (F10 `WatchIndexLoop`: happy
+path — created/modified/deleted/moved, skip-unchanged rule, debounce re-arm —
+and burst path — scan-active deferral, queue overflow/drain, alert-only
+folder). `bash run_tests.sh` runs every file with one command.
 
 When changing engine code, at minimum run `test_vpl.py`, `test_ingestion.py`,
 `test_saved.py`, `test_regressions.py`, `test_integration.py` and `test_fileops.py`
