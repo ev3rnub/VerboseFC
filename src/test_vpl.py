@@ -143,6 +143,39 @@ def main():
     assert roots.get('/r/reports') == 2, roots
     print("18. index list ok")
 
+    # --- quote-aware pipe splitting (F4) -------------------------------------
+    # content chosen so an escaped-quote / literal-pipe regex can be verified
+    db.insert_file(dict(name="quote.txt", full_path="/r/data/quote.txt",
+                        size_bytes=2048, size_human="2 KB", md5="b1", sha256="B1",
+                        extension=".txt", file_type="text/plain", file_category="text",
+                        created_at_epoch=NOW, modified_at_epoch=NOW,
+                        content='tag "a|b" end', content_preview='tag "a|b" end'))
+
+    # `\"` and `\|` inside a quoted run stay literal: the whole extract-add
+    # query survives splitting as one segment (escaped quotes neither open nor
+    # close the quote run), and `| head 50` after the closed quote still splits.
+    r = run(r'extract add pair "\"([a-z]+\|[a-z]+)\"" | head 50')
+    assert 'applied 1' in r.summary, r.summary
+    r = run('search tag | fields name, pair')
+    assert names(r) == ["quote.txt"], names(r)
+    assert list(r.df['pair']) == ['a|b'], r.df   # unescaped regex matched content
+    print("19. escaped-quote round-trip through extract add ok")
+
+    # An unterminated quote must raise VplError (message names the quote char)
+    # instead of silently swallowing the rest of the pipeline.
+    for bad, why in [
+        ('search "foo | where size>1mb', 'unterminated " swallowed the pipe'),
+        ("search 'foo | where size>1mb", "unterminated ' swallowed the pipe"),
+    ]:
+        try:
+            run(bad)
+            raise AssertionError(f"'{bad}' should have raised VplError ({why})")
+        except VplError as e:
+            assert 'unclosed' in str(e) and bad[7] in str(e), (bad, e)
+    # a *closed* quoted run keeps '|' literal: single search stage + head, runs clean
+    assert names(run('search "tag|end" | head 5')) == []  # no match; must only parse+run
+    print("20. unterminated-quote VplError + quoted-pipe-literal ok")
+
     for bad, why in [
         ('frobnicate x', 'unknown command'),
         ('where color==red', 'unknown field'),

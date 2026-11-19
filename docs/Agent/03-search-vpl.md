@@ -55,9 +55,12 @@ while a shadowing bare name does not.
 ingestion config at execute time.
 
 ### Pipe splitting — `_split_pipes` L168
-Char scan with a single quote state; `'` or `"` opens, same char closes; `|` splits
-only outside quotes. **No escape handling** — an unterminated quote swallows the
-rest of the query. Empty segments dropped.
+Char scan with a single quote state; `'` or `"` opens, the same *unescaped* char
+closes; `|` splits only outside quotes. A backslash before a quote (`\"`, `\'`)
+marks it literal — it never opens or closes a quote run, so escaped quotes and
+any `|` inside a quoted run stay literal. An unterminated quote raises
+`VplError` naming the unclosed quote (the UI shows `VPL: <message>`) instead of
+swallowing the rest of the query. Empty segments dropped.
 
 ### FTS normalization — `_normalize_fts` L188
 Quoted runs copied verbatim; each alphabetic run: `and`/`or`/`not` (any case) →
