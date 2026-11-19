@@ -44,13 +44,16 @@ matched internal row ids (false positives).
 **`tags`** (L115–124): `id` PK, `file_id` FK→files ON DELETE CASCADE, `tag`,
 `created_at`, `UNIQUE(file_id, tag)`. Not used by the shipped UI.
 
-**`search_history`** (L127–136): `id`, `query`, `timestamp`, `result_count`,
-`category`, `query_hash UNIQUE`; index `idx_history_timestamp(timestamp DESC)`.
+**`search_history`**: `id`, `query`, `timestamp`, `result_count`, `query_type`,
+`query_hash UNIQUE`; index `idx_history_timestamp(timestamp DESC)`. Older index
+files carry a misnamed `category` column here (it always held the query kind,
+e.g. `'fts'`); the rename migration renames it to `query_type` in place.
 
-**Reserved (created, never written by the UI):** `index_state` (L145–153),
-`index_versions` (L159–166), `search_cache` (L169–179) with indexes
-`idx_state_hash`, `idx_cache_hash`, `idx_cache_expires`. Kept so old index files load
-and `clear_all` has something to empty (comment L142–144).
+**Retired (no longer created):** `index_state`, `index_versions`, `search_cache`
+with `idx_state_hash`, `idx_cache_hash`, `idx_cache_expires`. Nothing ever wrote
+them — query results run live off FTS5 and per-file freshness rides on
+`files.modified_at_epoch`. `_drop_reserved_tables` drops them from older index
+files on first open, so old and new files converge on one schema.
 
 **`search_suggestions`** (L190–199): `id`, `term`, `category`, `suggestion_type`,
 `count`, `created_at`; index `idx_suggestions_term`.
@@ -61,11 +64,15 @@ and `clear_all` has something to empty (comment L142–144).
 **File indexes:** `idx_files_path(full_path)`, `idx_files_extension(extension)`,
 `idx_files_category(file_category)`, `idx_files_modified(modified_at_epoch)` (L223–232).
 
-### FTS migration — `_migrate_fts_file_id(conn)` L31–63
-Class lock `_fts_migration_lock` L29; called from `_initialize_schema` L112. If
-`sqlite_master.sql` for `content` lacks `unindexed`: create `content_v2` with
-`file_id UNINDEXED`, copy rows, `DROP TABLE content`, rename. `OperationalError` →
-rollback (another connection already did it). Rows preserved; no-op afterwards.
+### Schema migrations (all run from `_initialize_schema`; no-ops on fresh files)
+- `_migrate_fts_file_id(conn)` — class lock `_fts_migration_lock`; if the stored
+  SQL for `content` lacks `unindexed`: create `content_v2` with `file_id
+  UNINDEXED`, copy rows, `DROP TABLE content`, rename. Rows preserved;
+  `OperationalError` → rollback (another connection already did it).
+- `_drop_reserved_tables(conn)` — `DROP TABLE` on `index_state`, `index_versions`
+  and `search_cache` when `sqlite_master` still lists them (their indexes go too).
+- `_rename_history_category(conn)` — `ALTER TABLE search_history RENAME COLUMN
+  category TO query_type` (SQLite ≥ 3.25) while the old column name is present.
 
 ### File upsert / CRUD
 - `insert_file(file_data) -> int` L245: upsert on `full_path` — UPDATE all 16
@@ -74,9 +81,10 @@ rollback (another connection already did it). Rows preserved; no-op afterwards.
   `content (file_id, preview, full_content)`); single `commit()` L344.
 - `get_file_by_id` L347, `get_file_by_path` L358, `delete_file_by_path` L369 and
   `delete_file(file_id)` L537 (both delete FTS rows first), `clear_all()` L552.
-- ⚠️ `clear_all()` clears `content, tags, files, search_history, index_state,
-  index_versions, search_cache, search_suggestions` — it does **not** clear
-  `watch_alerts`, `saved_searches`, `scheduled_runs`, or the `ingest_*` tables.
+- ⚠️ `clear_all()` clears `content, tags, files, search_history, search_suggestions`
+  — it does **not** clear `watch_alerts`, `saved_searches`, `scheduled_runs`, or
+  the `ingest_*` tables. (The retired `index_state`/`index_versions`/`search_cache`
+  entries left this list when the tables were dropped from the schema.)
 
 ### Search / listing
 - `search_files(query, limit=100, offset=0)` L392:

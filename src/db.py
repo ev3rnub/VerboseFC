@@ -62,6 +62,53 @@ class SearchDatabase:
                 # Another connection already rebuilt it; this one can carry on.
                 conn.rollback()
 
+    def _drop_reserved_tables(self, conn):
+        """Drop the reserved-but-unused tables that older schemas created.
+
+        index_state, index_versions and search_cache were reserved "for future
+        use" from Phase 1, but nothing ever wrote them: query results are
+        served live from FTS5, and per-file freshness rides on
+        files.modified_at_epoch. A JSON result cache keyed on query+time-range
+        would go stale on every re-scan unless it tracked re-derived
+        ingestion rules too, and index_state only re-expressed what the files
+        table already knows — so all three are retired instead of adopted.
+        Dropping a table takes its indexes (idx_state_hash, idx_cache_hash,
+        idx_cache_expires) with it. No-op on fresh databases, since the
+        schema below no longer creates them.
+        """
+        try:
+            names = [row[0] for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND "
+                "name IN ('index_state', 'index_versions', 'search_cache')"
+            ).fetchall()]
+            if not names:
+                return
+            for name in names:
+                conn.execute(f'DROP TABLE IF EXISTS "{name}"')
+            conn.commit()
+        except sqlite3.OperationalError:
+            # Another connection already dropped them; this one can carry on.
+            conn.rollback()
+
+    def _rename_history_category(self, conn):
+        """Rename search_history.category to query_type in older index files.
+
+        The column always stored query kinds ('fts', …) — SearchHistory.add
+        writes its query_type argument there — so the old name was a misnomer
+        that read as "file category". Rename in place (SQLite >= 3.25) rather
+        than reusing the slot for a second meaning; existing rows survive.
+        """
+        try:
+            cols = [row[1] for row in
+                    conn.execute('PRAGMA table_info(search_history)').fetchall()]
+            if 'category' in cols and 'query_type' not in cols:
+                conn.execute(
+                    'ALTER TABLE search_history RENAME COLUMN category TO query_type')
+                conn.commit()
+        except sqlite3.OperationalError:
+            # Another connection already renamed it; this one can carry on.
+            conn.rollback()
+
     def _initialize_schema(self):
         """Create database schema if it doesn't exist."""
         conn = self._get_connection()
@@ -130,7 +177,7 @@ class SearchDatabase:
                 query TEXT NOT NULL,
                 timestamp TEXT NOT NULL,
                 result_count INTEGER DEFAULT 0,
-                category TEXT,
+                query_type TEXT,
                 query_hash TEXT UNIQUE
             )
         ''')
@@ -139,52 +186,13 @@ class SearchDatabase:
             ON search_history(timestamp DESC)
         ''')
         
-        # Reserved (nothing in the shipped UI writes to these three tables;
-        # they stay defined so older index files keep loading and clear_all
-        # has something to empty). See enhanced_features.py.
-        cursor.execute('''
-            CREATE TABLE IF NOT EXISTS index_state (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                file_path TEXT UNIQUE NOT NULL,
-                file_hash TEXT NOT NULL,
-                last_indexed TEXT NOT NULL,
-                indexed_version INTEGER DEFAULT 1
-            )
-        ''')
-        cursor.execute('''
-            CREATE INDEX IF NOT EXISTS idx_state_hash ON index_state(file_hash)
-        ''')
-        
-
-        cursor.execute('''
-            CREATE TABLE IF NOT EXISTS index_versions (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                version INTEGER NOT NULL,
-                created_at TEXT NOT NULL,
-                file_count INTEGER NOT NULL
-            )
-        ''')
-        
-
-        cursor.execute('''
-            CREATE TABLE IF NOT EXISTS search_cache (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                query_hash TEXT NOT NULL,
-                query_type TEXT NOT NULL,
-                results_json TEXT NOT NULL,
-                total_count INTEGER NOT NULL,
-                cached_at TEXT NOT NULL,
-                expires_at TEXT NOT NULL
-            )
-        ''')
-        cursor.execute('''
-            CREATE INDEX IF NOT EXISTS idx_cache_hash 
-            ON search_cache(query_hash)
-        ''')
-        cursor.execute('''
-            CREATE INDEX IF NOT EXISTS idx_cache_expires 
-            ON search_cache(expires_at)
-        ''')
+        # index_state, index_versions and search_cache used to be created here
+        # as "reserved for future use" tables that nothing ever wrote (see
+        # _drop_reserved_tables). They are no longer created on fresh
+        # databases, and older index files get them dropped on open.
+        # _rename_history_category fixes the same file's search_history.
+        self._drop_reserved_tables(conn)
+        self._rename_history_category(conn)
         
         # Search suggestions table for Phase 5
         cursor.execute('''
@@ -559,9 +567,6 @@ class SearchDatabase:
         cursor.execute('DELETE FROM tags')
         cursor.execute('DELETE FROM files')
         cursor.execute('DELETE FROM search_history')
-        cursor.execute('DELETE FROM index_state')
-        cursor.execute('DELETE FROM index_versions')
-        cursor.execute('DELETE FROM search_cache')
         cursor.execute('DELETE FROM search_suggestions')
         
         conn.commit()
