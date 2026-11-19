@@ -1,5 +1,5 @@
 """Integration smoke test for scan_runner, db alerts, watcher, file_actions."""
-import time, os, tempfile, shutil
+import time, os, tempfile, shutil, hashlib
 from pathlib import Path
 from collections import Counter
 
@@ -21,9 +21,20 @@ def main():
     db = SearchDatabase(str(db_dir / "idx.db"))
     idx = FileIndexer(db, hash_md5=False, hash_sha256=True, fast_hash_mb=0)
 
-    def index_fn(files, progress_callback, should_stop, is_paused):
+    def index_fn(files, progress_callback, should_stop, is_paused, scan_hashes=None):
         return idx.index_files(files, workers=2, progress_callback=progress_callback,
-                               should_stop=should_stop, is_paused=is_paused, skip_unchanged=True)
+                               should_stop=should_stop, is_paused=is_paused, skip_unchanged=True,
+                               scan_hashes=scan_hashes)
+
+    # F8 instrumentation: counting_compute must NOT run during the index phase
+    # of a hashed scan (the scan-phase hashes ride along), and a standalone
+    # index_files() call must still hash every file on its own.
+    compute_calls = []
+    _real_compute = idx._compute_hashes
+    def counting_compute(p):
+        compute_calls.append(p)
+        return _real_compute(p)
+    idx._compute_hashes = counting_compute
 
     # 1. scan with full hashing + indexing (single walk)
     c = ScanController()
@@ -37,6 +48,29 @@ def main():
     dup_groups = [k[:8] for k, v in h.items() if v > 1]
     print("   dup groups:", dup_groups, "| md5 disabled -> all empty:", all(r['md5'] == '' for r in c.results))
     assert len(dup_groups) == 1
+
+    # 1b. F8: the index phase must not recompute hashes the scan phase made
+    print("1b. index-phase hash recomputes during hashed scan (expect 0):", len(compute_calls))
+    assert len(compute_calls) == 0, compute_calls
+    # ...and the hashes stored in the DB equal the scan-phase ones byte-for-byte
+    # (the Duplicates view groups on sha256, so both sources must agree).
+    mismatch = {r['full_path'] for r in c.results
+                if r['sha256'] and (db.get_file_by_path(r['full_path']) or {}).get('sha256') != r['sha256']}
+    print("1b. DB hash != scan hash for:", sorted(mismatch) or "none")
+    assert not mismatch
+
+    # 1c. F8: standalone index_files() — the watchlist/incremental path with no
+    # scan-phase hash pass — must still hash each file on its own.
+    solo_root = Path(tempfile.mkdtemp(prefix="vfc_solo_"))
+    (solo_root / "solo.txt").write_text("solo content")
+    compute_calls.clear()
+    s_stats = idx.index_files(list(solo_root.iterdir()), workers=1)
+    print("1c. standalone index_files hash recomputes (expect 1):", len(compute_calls), "| stats:", s_stats)
+    assert len(compute_calls) == 1, compute_calls
+    assert s_stats['indexed'] == 1 and s_stats['skipped'] == 0
+    solo_row = db.get_file_by_path(str(solo_root / "solo.txt"))
+    assert solo_row and solo_row['sha256'] == hashlib.sha256(b"solo content").hexdigest()
+    shutil.rmtree(solo_root, ignore_errors=True)
 
     # 2. persistent re-scan skips unchanged
     c2 = ScanController()

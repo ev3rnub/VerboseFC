@@ -101,6 +101,32 @@ class FileIndexer:
                 "sha256": "ERROR" if self.hash_sha256 else ""
             }
     
+    def _reusable_hashes(self, file_path: str,
+                         scan_hashes: Optional[Dict[str, tuple]]) -> Optional[Dict[str, str]]:
+        """Reuse the scan phase's (md5, sha256) instead of re-reading the file.
+
+        Returns None (so the caller computes hashes itself) unless every hash
+        this indexer stores is present and usable in the scan-phase entry:
+        missing, empty or "ERROR" for an enabled hash means the phases were
+        not configured alike (or the file was unreadable), so recomputing
+        keeps the stored hash truthful and the Duplicates group keys stable.
+        A scan hash equals a recomputed one byte-for-byte when both phases
+        share the md5/sha256/fast-prefix settings, which is how the app and
+        the integration tests configure them.
+        """
+        if not scan_hashes:
+            return None
+        entry = scan_hashes.get(file_path)
+        if not entry:
+            return None
+        md5, sha256 = (list(entry) + ["", ""])[:2]
+        if self.hash_md5 and (not md5 or md5 == "ERROR"):
+            return None
+        if self.hash_sha256 and (not sha256 or sha256 == "ERROR"):
+            return None
+        return {"md5": md5 if self.hash_md5 else "",
+                "sha256": sha256 if self.hash_sha256 else ""}
+
     def _is_ignored_name(self, file_path: Path) -> bool:
         """Files that should not be indexed at all (Windows shell leftovers)."""
         return file_path.name.lower() in ("thumbs.db", "$desktop.ini")
@@ -126,17 +152,24 @@ class FileIndexer:
         if samples is not None and len(samples) < 5:
             samples.append(f"{file_path.name}: {type(exc).__name__}: {exc}")
     
-    def _process_single_file(self, file_path: Path) -> Optional[Dict]:
+    def _process_single_file(self, file_path: Path,
+                             scan_hashes: Optional[Dict[str, tuple]] = None) -> Optional[Dict]:
         """
         Process a single file for indexing.
         Returns a dict with all file data or None if processing fails.
+
+        scan_hashes: optional {path: (md5, sha256)} carried over from the scan
+        phase; when it holds a usable entry for this file the hashes are
+        reused instead of re-reading the file.
         """
         try:
             # Get file stats
             stats = self._get_file_stats(file_path)
             
-            # Compute hashes
-            hashes = self._compute_hashes(str(file_path))
+            # Compute hashes (or reuse the scan phase's — one hash pass per file)
+            hashes = self._reusable_hashes(str(file_path), scan_hashes)
+            if hashes is None:
+                hashes = self._compute_hashes(str(file_path))
             
             # Categorize file
             file_category = self.extractor.categorize_file(file_path)
@@ -250,7 +283,8 @@ class FileIndexer:
                     progress_callback: Callable = None,
                     should_stop: Callable = None,
                     is_paused: Callable = None,
-                    skip_unchanged: bool = False) -> Dict:
+                    skip_unchanged: bool = False,
+                    scan_hashes: Optional[Dict[str, tuple]] = None) -> Dict:
         """
         Index a pre-discovered list of files (avoids re-walking the tree).
         
@@ -261,6 +295,8 @@ class FileIndexer:
             should_stop: Optional callable returning True to abort (cancel)
             is_paused: Optional callable returning True while paused
             skip_unchanged: If True, skip files already indexed with the same mtime
+            scan_hashes: Optional {path: (md5, sha256)} from the scan hash phase;
+                files with a usable entry skip their own hash read
         
         Returns:
             Statistics dict with indexing results
@@ -315,7 +351,7 @@ class FileIndexer:
                     break
                 batch = file_paths[start:start + batch_size]
                 future_to_file = {
-                    executor.submit(self._process_single_file, f): f
+                    executor.submit(self._process_single_file, f, scan_hashes): f
                     for f in batch
                 }
                 for future in as_completed(future_to_file):

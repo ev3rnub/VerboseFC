@@ -111,19 +111,24 @@ hash_md5=True, hash_sha256=True, fast_hash_mb=0.0)` L18–36.
 `_stats` keys L37–45: `total, indexed, skipped, errors, content_extracted,
 content_skipped, error_samples`.
 
-**Per-file pipeline** `_process_single_file` L129–181:
-1. `_get_file_stats` L47 — `time.ctime` strings + raw epochs.
-2. `_compute_hashes` L69–102 — 4096-byte chunks; disabled hash → `""`;
+**Per-file pipeline** `_process_single_file` (takes optional `scan_hashes` from the
+scan hash phase — reuse skips the re-read, see `01-architecture.md` pipeline note):
+1. `_get_file_stats` — `time.ctime` strings + raw epochs.
+2. Hashes: `_reusable_hashes` returns the scan-phase `(md5, sha256)` when every
+   stored hash is present and usable (no second file read; identical settings make
+   it byte-identical to a recompute, so Duplicates group keys are unchanged);
+   falls back to `_compute_hashes` — 4096-byte chunks; disabled hash → `""`;
    `fast_hash_mb>0` reads only that prefix; any read exception → `"ERROR"` for
-   enabled hashes.
-3. `extractor.categorize_file` + `get_file_type_display` (L142–143).
-4. Content gate `_should_extract_content` L117: skips ignored names
-   (`_is_ignored_name` L104: `thumbs.db`, `$desktop.ini`) and oversized files
-   (`_content_too_large` L108–115: `size_bytes > max_content_size`;
+   enabled hashes. Watchlist/incremental and standalone `index_files()` calls
+   carry no `scan_hashes` and therefore always hash on their own.
+3. `extractor.categorize_file` + `get_file_type_display`.
+4. Content gate `_should_extract_content`: skips ignored names
+   (`_is_ignored_name`: `thumbs.db`, `$desktop.ini`) and oversized files
+   (`_content_too_large`: `size_bytes > max_content_size`;
    `max_content_size = 0` disables the gate). Oversized files are indexed
-   metadata-only and counted in `content_skipped` (L154–157).
-5. `extractor.extract_content` L151 → returns the `file_data` dict L159–178.
-   Failures → `_note_error` L123 (≤5 `error_samples` of `"name: ExcType: msg"`), return `None`.
+   metadata-only and counted in `content_skipped`.
+5. `extractor.extract_content` → returns the `file_data` dict.
+   Failures → `_note_error` (≤5 `error_samples` of `"name: ExcType: msg"`), return `None`.
 
 **Batch API:**
 - `index_file(path, callback=None)` L183.

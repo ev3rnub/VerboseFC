@@ -440,15 +440,19 @@ def main():
             }
             index_fn = None
             if enable_indexing:
-                def index_fn(files, progress_callback, should_stop, is_paused):
-                    # Reuses the scan's file list — no second directory walk
+                def index_fn(files, progress_callback, should_stop, is_paused,
+                             scan_hashes=None):
+                    # Reuses the scan's file list — no second directory walk,
+                    # and scan_hashes lets the indexer skip its own hash pass
+                    # (one hash read per file per scan instead of two).
                     return indexer.index_files(
                         files,
                         workers=workers,
                         progress_callback=progress_callback,
                         should_stop=should_stop,
                         is_paused=is_paused,
-                        skip_unchanged=persistent_index
+                        skip_unchanged=persistent_index,
+                        scan_hashes=scan_hashes,
                     )
             controller.start(root, max_depth, workers, hash_opts, index_fn)
             st.session_state['scan_controller'] = controller

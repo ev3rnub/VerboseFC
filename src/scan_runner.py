@@ -5,6 +5,7 @@ pause / resume / cancel controls and configurable hashing.
 """
 
 import hashlib
+import inspect
 import os
 import time
 import threading
@@ -217,7 +218,9 @@ class ScanController:
             self._set(total=len(files), done=0, phase="hash")
 
             # Phase 2: parallel hashing (batched so pause/cancel respond quickly)
+            hashed = False
             if files and (hash_opts.get('md5') or hash_opts.get('sha256')):
+                hashed = True
                 batch_size = max(32, workers * 32)
                 with ProcessPoolExecutor(max_workers=max(1, workers)) as executor:
                     for start in range(0, len(files), batch_size):
@@ -262,14 +265,32 @@ class ScanController:
                         self.done += 1
                         self.current = str(f)
 
-            # Phase 3: indexing (reuses the same file list — no second walk)
+            # Phase 3: indexing (reuses the same file list — no second walk).
+            # The hashes computed in phase 2 ride along so the indexer does not
+            # re-read file bytes to re-hash them (FileIndexer._reusable_hashes);
+            # the file bytes are read once per scan, not twice. A custom
+            # index_fn without a scan_hashes parameter still gets the old
+            # 4-argument call, so old call sites keep working.
             if index_fn is not None and files:
                 self._set(phase="index", done=0, total=len(files))
+                kwargs = {}
+                if hashed and self.results:
+                    scan_hashes = {r["full_path"]: (r["md5"], r["sha256"])
+                                   for r in self.results if r.get("full_path")}
+                    try:
+                        params = inspect.signature(index_fn).parameters
+                        if ('scan_hashes' in params or
+                                any(p.kind is p.VAR_KEYWORD
+                                    for p in params.values())):
+                            kwargs['scan_hashes'] = scan_hashes
+                    except (TypeError, ValueError):
+                        pass
                 self.index_stats = index_fn(
                     self.file_list,
                     progress_callback=lambda d, t, cur: self._set(done=d, total=t, current=cur),
                     should_stop=self._stopped,
-                    is_paused=lambda: self._pause.is_set()
+                    is_paused=lambda: self._pause.is_set(),
+                    **kwargs
                 )
 
             if self._stopped():

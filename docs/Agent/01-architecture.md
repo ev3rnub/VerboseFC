@@ -58,8 +58,10 @@ Sidebar: Base Path + options
    └─ ScanController.start(root, depth, workers, hash_opts, index_fn)
         1. walk  : os.walk, depth + SKIP_DIRS/SKIP_NAMES pruning → file_list (reused!)
         2. hash  : scan_worker per file (md5/sha256, optional 1 MB fast prefix) → results
-        3. index : FileIndexer.index_files(file_list, skip_unchanged=persistent)
-             per file: stat → hashes (again, see note) → categorize →
+        3. index : FileIndexer.index_files(file_list, skip_unchanged=persistent,
+                 scan_hashes=…) — reuses the file list AND the phase-2 hashes
+             per file: stat → hashes (reused from phase 2 when present, see note)
+             → categorize →
              ContentExtractor.extract_content (caps: 10 MB file / 2 MB read / 500k chars)
              → db.insert_file (files upsert + FTS5 content row)
    └─ UI states: scan_results DataFrame, scan_root, index_stats
@@ -67,9 +69,16 @@ Sidebar: Base Path + options
         └─ Search / Ingestion / Watch read the DB
 ```
 
-Note: hashing happens in **both** the scan phase (for the duplicates DataFrame) and
-the indexer phase (stored per row). The single *walk* is the optimization —
-`index_files` reuses `file_list` rather than re-walking.
+Note: hashing runs **once** per file. `ScanController._run` collects the phase-2
+hashes into a `{path: (md5, sha256)}` map and hands it to `index_fn` as a
+`scan_hashes=` kwarg (only when `inspect.signature` says the callback accepts it,
+so old 4-arg `index_fn`s keep working); `FileIndexer.index_files` stores those
+instead of re-reading bytes. Both phases are configured from the same
+hash_md5/hash_sha256/fast-prefix settings, so a reused hash is byte-identical to
+a recomputed one and the Duplicates view's sha256 (+ fast-mode size) group keys
+are unchanged. A standalone `index_files()`/`index_file()` call (watchlist,
+`index_directory`, tests) gets no scan map and hashes on its own as before.
+The single *walk* stays too — `index_files` reuses `file_list` rather than re-walking.
 
 - **Skip-unchanged:** with Persistent Index on, `index_files` drops files whose
   stored `modified_at_epoch` matches the current mtime within 1e-6 s.
