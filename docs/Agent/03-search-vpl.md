@@ -103,13 +103,17 @@ is wrapped as `(<match>)` and bound as the FTS5 `MATCH ?` argument — users get
 - `index add <name> <path-prefix> [exts=a,b]` L424 — name lowercased, `exts=`/`ext=`
   removed anywhere from the remainder.
 - `index rm <name>` L440.
-- `sourcetype add <name> [exts=…] [path=…] [content="regex"]` L447 — at least one
+- `sourcetype add <name> [exts=…] [path=…] [content="regex"]` — at least one
   matcher; `content=` accepts double/single-quoted or bare values.
   ⚠️ the regex is matched against the `file_type` display string, not file content
-  (see 04-data-layer.md). `_dispatch_sourcetype` L497: `add` only; any other sub
-  falls through to the `sourcetypes` report parser (so `sourcetype 5` ≡ `sourcetypes 5`).
-- `extract add <name> "regex(with (group))" [sourcetype=text]` L469 — the only
-  parser with backslash escapes (`\"` unescaped L477).
+  (see 04-data-layer.md).
+- `sourcetype rm <name>` / `extract rm <name>` (also `remove`/`delete`) — remove
+  the named rule, then `reindex_all()` re-derives index/sourcetype/extracted_json.
+  `_dispatch_sourcetype`: `add` | `rm|remove|delete` | empty or numeric arg
+  (report form, so `sourcetype 5` ≡ `sourcetypes 5`); any other sub → VplError
+  (the old silent fall-through to the sourcetypes report was the F5 defect).
+- `extract add <name> "regex(with (group))" [sourcetype=text]` — the only
+  parser with backslash escapes (`\"` unescaped).
 
 ### `parse_vpl(query, db=None) -> list` L529
 Empty → VplError. Field map = `_build_ctx(db, query).cols` **only when `db` is

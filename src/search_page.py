@@ -19,9 +19,10 @@ import streamlit as st
 from file_actions import open_path, reveal_path
 from saved_searches import (TIME_RANGES, SavedSearchStore, SchedulerThread,
                             time_range_bounds)
-from vpl_parser import (ExtractAddStage, FieldSummaryStage, IndexAddStage,
-                        IndexesStage, IndexRmStage, SearchStage, SourcetypeAddStage,
-                        SourcetypesStage, StatsStage, VplError, WhereStage,
+from vpl_parser import (ExtractAddStage, ExtractRmStage, FieldSummaryStage,
+                        IndexAddStage, IndexesStage, IndexRmStage, SearchStage,
+                        SourcetypeAddStage, SourcetypeRmStage, SourcetypesStage,
+                        StatsStage, VplError, WhereStage,
                         add_time_range, parse_vpl, run_vpl, vpl_count,
                         vpl_field_counts, vpl_timeline)
 
@@ -234,11 +235,12 @@ def _field_sidebar(db, out: dict):
 
 def _is_report(out: dict) -> bool:
     """True when the pipeline ends in a report/config command (stats,
-    sourcetypes, fieldsummary, index list, index add/rm, sourcetype add,
-    extract add) — those return summary rows, not files."""
+    sourcetypes, fieldsummary, index list, index add/rm, sourcetype add/rm,
+    extract add/rm) — those return summary rows, not files."""
     return any(isinstance(s, (StatsStage, SourcetypesStage, FieldSummaryStage,
                               IndexesStage, IndexAddStage, IndexRmStage,
-                              SourcetypeAddStage, ExtractAddStage))
+                              SourcetypeAddStage, SourcetypeRmStage,
+                              ExtractAddStage, ExtractRmStage))
                for s in out['stages'])
 
 
