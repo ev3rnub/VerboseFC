@@ -266,7 +266,7 @@ def _events_tab(db, out: dict):
         st.write("")
         st.write("")
         st.download_button("⬇️ CSV", df.to_csv(index=False).encode('utf-8'),
-                           "search_results.csv", "text/csv", key="ev_csv",
+                           "search_results.csv", "text/csv", key="ev_csv_results",
                            width='stretch')
 
     page_df = df.iloc[(page - 1) * per_page: page * per_page]

@@ -72,9 +72,9 @@ indexed count, content-extracted count, unchanged-skipped; `content_skipped` and
 
 ### Main tabs (L520–535)
 `st.tabs(["📁 File Explorer", search_label, "📥 Ingestion", "📊 Storage", "🗄️ Database", alert_label])`
-unpacked into `main_tab1, main_tab2, main_tab3, main_tab4, main_tab6, main_tab5` —
-**variable names main_tab5/main_tab6 are inverted vs. display position** (6th tab is
-Watch in `main_tab5`, 5th is Database in `main_tab6`).
+unpacked into `main_tab1, main_tab2, main_tab3, main_tab4, main_tab5, main_tab6` —
+variable names match display position (5th tab is Database in `main_tab5`,
+6th is Watch in `main_tab6`).
 Badges: Watch tab label shows unacknowledged alert count (`db.get_unacknowledged_alert_count()`);
 Search tab label shows unseen scheduled runs (`saved_store.unseen_runs(sched_seen_id)`).
 `SavedSearchStore` / `IngestionStore` are rebuilt only when `store_db_path != db_path`.
@@ -138,7 +138,7 @@ hovertemplate. Drill UI (chart clicks are not captured in vanilla Streamlit):
 selectbox of top-30 children + **⬅ Up one level** + **🏠 Root**, each sets
 `diskmap_path` + rerun.
 
-### Tab 6 (var `main_tab5`) — Watch (L875–1008)
+### Tab 6 (var `main_tab6`) — Watch (L875–1008)
 State: `watch_paths` list, `watcher` (FolderWatcher or None), `picked_watch`.
 Row: "Folder to watch" text + **📁 Browse…** + **➕ Add folder** (validates dir,
 dedupes, live `watcher.watch(p)`). **🟢 Start monitoring** builds
@@ -149,7 +149,7 @@ Alerts render in a nested `@st.fragment(run_every=3.0)` (`alerts_section` L983):
 "Unacknowledged only" checkbox, `db.get_alerts(limit=200, include_acknowledged=…)`,
 metrics, **✔ Acknowledge all**, **🧹 Clear all alerts**.
 
-### Tab 5 (var `main_tab6`) — Database (L1011–1246)
+### Tab 5 (var `main_tab5`) — Database (L1011–1246)
 `collect_db_stats(db_path)` from `db_stats.py` (see 05-services). Headline metrics
 File size / Actual used / Free (reusable) / Integrity / Journal mode; row counts for
 `files, content, search_history, watch_alerts`. Sub-tabs
@@ -233,7 +233,8 @@ Constants: `VPL_STARTS` L28 (prefixes that mean "already a pipeline");
   wording and Events layout.
 - `_events_tab` L245: report → `st.dataframe` + CSV (`vpl_report.csv`). Files →
   pagination (`ev_per_page` 20/50/100, `ev_page`), CSV (`search_results.csv`;
-  duplicate key `ev_csv` is harmless — branches are mutually exclusive), per row:
+  keys `ev_csv` (report) / `ev_csv_results` (files) — unique; branches are
+  mutually exclusive anyway), per row:
   modified timestamp caption, `**name** · size · ext · category`, path,
   `st.expander("▸")` with `st.json` subset + **📂 Open** / **📍 Reveal** /
   **🗑 Remove from results** (`ev_rm_{page}_{i}` mutates `search_out['df']` in place),
@@ -253,7 +254,7 @@ Constants: `VPL_STARTS` L28 (prefixes that mean "already a pipeline");
 
 ### Session-state keys (search_page.py)
 `sched_thread, time_range_pick, tr_from, tr_to, q_area_h, vpl_query, _q_hit,
-search_out, ev_per_page, ev_page, ev_csv, ev_open_/ev_reveal_/ev_rm_<page>_<i>,
+search_out, ev_per_page, ev_page, ev_csv, ev_csv_results, ev_open_/ev_reveal_/ev_rm_<page>_<i>,
 drill_<field>_<value>, save_name, save_query, sched_<id>, run_<id>, del_<id>, hist_<id>`.
 
 ## 3. `ingestion_page.py` — the Ingestion tab

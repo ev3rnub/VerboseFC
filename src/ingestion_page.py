@@ -236,11 +236,10 @@ def _test_regex(db, pattern: str):
     if rx.groups < 1:
         st.session_state['ingest_msg'] = "❌ test: regex needs one capture group, e.g. (word)"
         st.rerun()
-    cur = db._get_connection().cursor()
-    cur.execute('SELECT f.name, c.full_content FROM files f '
-                'JOIN content c ON c.file_id = f.id LIMIT 2000')
+    rows = db.read_query('SELECT f.name, c.full_content FROM files f '
+                         'JOIN content c ON c.file_id = f.id LIMIT 2000')
     hits = []
-    for r in cur.fetchall():
+    for r in rows:
         m = rx.search(r['full_content'] or '')
         if m:
             hits.append({'file': r['name'], 'value': m.group(1),

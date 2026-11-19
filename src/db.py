@@ -25,7 +25,24 @@ class SearchDatabase:
             self._local.connection.row_factory = sqlite3.Row
             self._initialize_schema()
         return self._local.connection
-    
+
+    def read_query(self, sql: str, params: Tuple = ()) -> List[Dict]:
+        """Public read-only helper: run a SELECT/WITH read on the thread-local
+        connection and return rows as plain dicts.
+
+        Prefer this over `_get_connection()` when a caller only needs to read:
+        the connection is shared with the indexing writers, so this keeps raw
+        connection handling in one place and refuses anything but reads.
+        """
+        stmt = sql.lstrip()
+        if not stmt.upper().startswith(("SELECT", "WITH")):
+            raise ValueError("read_query only accepts SELECT/WITH statements, "
+                             f"got: {stmt[:40]!r}")
+        conn = self._get_connection()
+        cursor = conn.cursor()
+        cursor.execute(sql, params)
+        return [dict(row) for row in cursor.fetchall()]
+
     _fts_migration_lock = threading.Lock()
 
     def _migrate_fts_file_id(self, conn):

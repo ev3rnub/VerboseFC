@@ -482,9 +482,9 @@ def main():
             time.sleep(0.4)
             st.rerun()
 
-        elif not getattr(controller, '_handled', False):
-            # Scan finished — collect results
-            controller._handled = True
+        elif controller.claim_finished():
+            # Scan finished — collect results (once per controller; the
+            # controller itself tracks whether the completion was handled)
             if controller.status == 'error':
                 st.error(f"Scan failed:\n{controller.error}")
             if controller.results:
@@ -530,7 +530,7 @@ def main():
     new_runs = saved_store.unseen_runs(st.session_state.get('sched_seen_id', 0))
     search_label = f"🔍 Search ({new_runs})" if new_runs else "🔍 Search"
     ingest_store = st.session_state['ingest_store']
-    main_tab1, main_tab2, main_tab3, main_tab4, main_tab6, main_tab5 = st.tabs(
+    main_tab1, main_tab2, main_tab3, main_tab4, main_tab5, main_tab6 = st.tabs(
         ["📁 File Explorer", search_label, "📥 Ingestion", "📊 Storage", "🗄️ Database", alert_label]
     )
 
@@ -975,7 +975,7 @@ def main():
                 render_disk_map(sdf)
 
     # ==================== WATCH DASHBOARD ====================
-    with main_tab5:
+    with main_tab6:
         st.subheader("👀 Folder Change Monitoring")
 
         if 'watch_paths' not in st.session_state:
@@ -1111,7 +1111,7 @@ def main():
         alerts_section()
 
     # ==================== DATABASE DASHBOARD ====================
-    with main_tab6:
+    with main_tab5:
         st.subheader("🗄️ Database Dashboard")
         st.caption(f"Stats for the SQLite file backing this session: `{db_path}`")
 
