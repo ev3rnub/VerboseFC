@@ -32,7 +32,7 @@ lines, failures raise or `sys.exit(1)`. No test framework dependency.
 | `test_saved.py` (67 L) | `SavedSearchStore`/`time_range_bounds`: range mapping incl. custom `YYYY-MM-DD..YYYY-MM-DD`; save/list with invalid-VPL rejection at save time; `run_saved` count; `set_schedule` + `run_due` interval math; `recent_runs`/`unseen_runs`; broken query recorded in `scheduled_runs.error` instead of raising; `delete` cascades runs. |
 | `test_gutter.py` (79 L) | Streamlit `AppTest` headless test of the search-bar line-number gutter in `search_page.render_search_tab` (absent at `q_area_h==44`, `<div class="vfc-gutter">1</div>` expanded, `1<br>2<br>3` for 3-line query, query text never mutated, disappears on collapse; `FakeDB`/`FakeStore`). |
 | `test_integration.py` (121 L) | End-to-end smoke: `ScanController` + `FileIndexer.index_files(skip_unchanged=True)` single walk (4 files, one sha256 duplicate group, md5 disabled → empty); re-scan `skipped=4/indexed=0`; fast hashing (`fast_limit=1024`); cancel mid-scan → partial results + status `cancelled`; pause/resume completes 600 files; `add_alert`/`acknowledge_all_alerts`; `FolderWatcher` fires a `created` event; `backup_move` mirrors relative path and deletes the original. |
-| `test_regressions.py` (171 L) | The 11/05 fixes, 7 numbered `check()`s (exit 1 on failure): numeric query can't match `file_id` (UNINDEXED); legacy FTS table rebuilt in place (rows kept, false positive gone); content size cap enforced (`content_available==0`, `content_skipped==1`); archive member count cap (`MAX_ARCHIVE_ENTRIES`) + per-member read cap (`ARCHIVE_MEMBER_READ_BYTES`); single-file text read bounded at `MAX_CONTENT_CHARS` even with `max_content_size=0`; `duplicate_mover_targets` refuses to move everything without a valid keeper; `get_all_files_meta` omits `content_preview`. |
+| `test_regressions.py` (242 L) | The 11/05 fixes + F3, 8 numbered `check()` sections (exit 1 on failure): numeric query can't match `file_id` (UNINDEXED); legacy FTS table rebuilt in place (rows kept, false positive gone); content size cap enforced (`content_available==0`, `content_skipped==1`); archive member count cap (`MAX_ARCHIVE_ENTRIES`) + per-member read cap (`ARCHIVE_MEMBER_READ_BYTES`); single-file text read bounded at `MAX_CONTENT_CHARS` even with `max_content_size=0`; `duplicate_mover_targets` refuses to move everything without a valid keeper; `get_all_files_meta` omits `content_preview`; HTML/XML routed through BeautifulSoup before the plain-text path (script/style stripped when bs4 present, raw-text fallback otherwise; oversized/malformed markup degrades to a valid contract tuple). |
 | `test_fileops.py` (116 L) | `file_actions.move_files_out` batch mover: mirrored backup paths, missing files reported instead of moved, one unreadable file does not abort the batch, empty backup destination refuses to move, Trash action guarded where send2trash is available; plus `db.delete_file_by_path` — the index-row purge the File List applies to moved files. |
 Eight files total; the table above covers all of them.
 
@@ -62,8 +62,10 @@ intended-to-survive behavior (regression-tested where noted).
   `scheduled_runs`, `ingest_*` untouched (`db.py` L552).
 
 ### Dead / unreachable code (candidates for cleanup, harmless today)
-- `content_extractor.py`: BeautifulSoup branch for `.html/.htm/.xml` L196–209 —
-  `TEXT_EXTENSIONS` (branch 1) returns first.
+- ~~`content_extractor.py`: BeautifulSoup branch for `.html/.htm/.xml`~~ —
+  FIXED 2026-11-19 (F3): the BS4 branch now dispatches before `TEXT_EXTENSIONS`
+  (first branch in `extract_content`), with a raw-text fallback when bs4 is
+  missing or stripping would empty the content.
 - `search_engine.py`: retired (F2) — the whole NL keyword path was deleted:
   `parse_query`/`build_fts_query`/`build_metadata_filter`, fuzzy matching,
   proximity `NEAR()` handling, the metadata-only fallback (`search_files_by_metadata`

@@ -164,29 +164,34 @@ dead code) was removed in F2. Not used by the Streamlit app. `create_indexer(db_
 
 `TEXT_EXTENSIONS` L37: .txt .md .csv .json .xml .log .html .htm plus the code list.
 
-`extract_content(file_path) -> (full_content, preview)` L78–212, dispatch order:
-1. `TEXT_EXTENSIONS` → `_get_text_from_file` L46–66 (bounded prefix read, strips
+`extract_content(file_path) -> (full_content, preview)` L78–229, dispatch order:
+1. `.html/.htm/.xml` → BeautifulSoup with `html.parser`, `script`/`style`
+   decomposed, whitespace collapsed (L90–115). Dispatched FIRST because these
+   suffixes are also in `TEXT_EXTENSIONS`; the old order let that branch catch
+   them first and index raw tag soup (F3 fix, 2026-11-19). If bs4 is absent or
+   stripping would empty the text, falls back to the raw text — a
+   markup-only file (e.g. attribute-heavy `.xml`) stays searchable.
+2. `TEXT_EXTENSIONS` → `_get_text_from_file` L46–66 (bounded prefix read, strips
    UTF-8 BOM, `decode('utf-8', errors='replace')`, truncate at `MAX_CONTENT_CHARS`
    with `"\n\n[Content truncated - file too large]"`).
-2. `.pdf` → PyPDF2, `page.extract_text()` joined by `\n` (L93–105).
-3. `.docx` → python-docx paragraphs (L108–116).
-4. `.xlsx` → openpyxl `read_only=True`, tab-joined rows, blocks `Sheet: <name>` (L119–134).
-5. `.pptx` → python-pptx shapes, blocks `Slide N:` (L137–152).
-6. archives `.zip/.tar/.gz/.7z/.rar` L155–164 — full-suffix `.tar.gz` handled;
+3. `.pdf` → PyPDF2, `page.extract_text()` joined by `\n` (L126–139).
+4. `.docx` → python-docx paragraphs (L141–150).
+5. `.xlsx` → openpyxl `read_only=True`, tab-joined rows, blocks `Sheet: <name>` (L152–168).
+6. `.pptx` → python-pptx shapes, blocks `Slide N:` (L170–186).
+7. archives `.zip/.tar/.gz/.7z/.rar` L187–198 — full-suffix `.tar.gz` handled;
    plain `.gz` intentionally skipped; `.rar` falls through (metadata only);
-   others → `extract_archive_content` L214–311:
+   others → `extract_archive_content` L231–328:
    `member_text` keeps only `ARCHIVE_MEMBER_EXTS` members, reads 4096 B each, emits
    `"{name}:\n" + decoded[:1000]`; zip via `infolist()` capped 50; tar via
    `tarfile.open`; 7z via optional `py7zr` (`ImportError` → None,None) reading at
    most 50 listed entries (deliberate — `readall()` would decompress everything).
-7. `.eml` → stdlib `email`, `msg.walk()` keeping text/plain & text/html (L167–193).
-8. `.html/.htm/.xml` → BeautifulSoup with `script`/`style` decomposed (L196–209) —
-   **unreachable**: branch 1 catches them first.
-9. else `(None, None)`. Every branch `try/except → (None, None)`.
+8. `.eml` → stdlib `email`, `msg.walk()` keeping text/plain & text/html (L199–227).
+9. else `(None, None)`. Every branch `try/except → (None, None)` or (markup)
+   falls back to raw text; nothing raises.
 
 Preview: `_get_preview(content, 500)` L68–76 — whitespace-collapsed first 500 chars + `"..."`.
-`categorize_file` L313–320 (first set containing the lowercase suffix);
-`get_file_type_display` L322–338 → `"Category (ext)"` (or `"Category (no extension)"`) —
+`categorize_file` L330–337 (first set containing the lowercase suffix);
+`get_file_type_display` L339–355 → `"Category (ext)"` (or `"Category (no extension)"`) —
 this display string is what the sourcetype `content_regex` is matched against (see §4).
 
 ## 4. `ingestion.py` — `IngestionStore`

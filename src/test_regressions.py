@@ -15,6 +15,9 @@ Covers the behaviours that were broken (or unguarded) before the fixes:
      read from the FULL stored content (F12) — not a head-truncated dump.
   9. The CSV and JSON exports beside a result page carry the same rows, and the
      four dead export/preview helpers in verboseFC.py stay deleted (F12).
+ 10. HTML/XML dispatch through BeautifulSoup before the plain-text path (F3):
+     script/style/attribute noise is stripped when bs4 is installed, and
+     malformed or bs4-less environments fall back to raw text without raising.
 """
 
 import csv
@@ -24,6 +27,12 @@ import sys
 import tempfile
 import zipfile
 from pathlib import Path
+
+try:
+    import bs4  # noqa: F401  (markup path vs raw-text fallback is chosen by env)
+    HAVE_BS4 = True
+except ImportError:
+    HAVE_BS4 = False
 
 from content_extractor import (ARCHIVE_MEMBER_READ_BYTES, MAX_ARCHIVE_ENTRIES,
                                MAX_CONTENT_CHARS, ContentExtractor)
@@ -207,6 +216,69 @@ def main():
           'a dead helper survived in verboseFC.py')
 
     db6.close()
+
+    # --- 10. HTML/XML go through BeautifulSoup, not raw tag text --------------
+    html_fix = tmp / 'page.html'
+    html_fix.write_text(
+        '<!DOCTYPE html><html><head>'
+        '<style>body { font: stylenoise27 serif; }</style>'
+        '<script>var beacon = "scripthash27";</script>'
+        '</head><body data-customer="attrtoken27">'
+        '<p>lighthouse27 inspection notes</p>'
+        '<a href="/x/blink">blink</a></body></html>',
+        encoding='utf-8')
+    full_h, preview_h = ContentExtractor().extract_content(html_fix)
+    if HAVE_BS4:
+        check('html markup stripped: script/style absent',
+              full_h is not None and 'scripthash27' not in full_h and 'stylenoise27' not in full_h,
+              repr(full_h)[:120])
+        check('html markup stripped: attribute noise absent',
+              full_h is not None and 'attrtoken27' not in full_h, repr(full_h)[:120])
+    else:
+        check('html raw-text fallback keeps file searchable (no bs4)',
+              full_h is not None and 'lighthouse27' in full_h and 'scripthash27' in full_h,
+              repr(full_h)[:120])
+
+    db8 = SearchDatabase(str(tmp / 'markup.db'))
+    indexer8 = FileIndexer(db8)
+    html_id = indexer8.index_file(html_fix)
+    row_h = db8.get_file_by_id(html_id)
+    check('html file indexed with content', row_h['content_available'] == 1, repr(row_h))
+    _r, n_body = db8.search_files('lighthouse27')     # term present as body text
+    _r, n_noise = db8.search_files('scripthash27')    # term present only in markup noise
+    check('body text searchable through markup path', n_body == 1, f'{n_body} rows')
+    if HAVE_BS4:
+        check('script-only token gone from stored content and index', n_noise == 0,
+              f'{n_noise} rows')
+
+    xml_fix = tmp / 'widget.xml'
+    xml_fix.write_text('<?xml version="1.0"?><widget label="attrtoken27"><part name="gearbox77"/>'
+                       '</widget>', encoding='utf-8')
+    full_x, _px = ContentExtractor().extract_content(xml_fix)
+    check('pure-markup XML falls back to raw text (stays searchable)',
+          full_x is not None and 'gearbox77' in full_x, repr(full_x)[:120])
+    indexer8.index_file(xml_fix)
+    _r, n_xml = db8.search_files('gearbox77')
+    check('XML attribute-only term stays searchable', n_xml == 1, f'{n_xml} rows')
+
+    # (c) oversized and malformed markup must degrade cleanly, never raise
+    big_html = tmp / 'big.html'
+    big_html.write_text('<html><body>' + ('filler paragraph text ' * (MAX_CONTENT_CHARS // 18))
+                        + '</body></html>', encoding='utf-8')   # ~630 KB, over the read cap
+    full_b, _pb = ContentExtractor().extract_content(big_html)
+    check('oversized HTML stays inside the content budget',
+          full_b is not None and len(full_b) <= MAX_CONTENT_CHARS + 60, f'{len(full_b or "")} chars')
+
+    bad_html = tmp / 'broken.html'
+    bad_html.write_bytes(b'<html><div class="x"><p>unclosed \x81\xff <scrIpt>x = scripthash27')
+    result_bad = ContentExtractor().extract_content(bad_html)
+    check('malformed HTML returns a valid contract tuple, never raises',
+          result_bad == (None, None) or (isinstance(result_bad[0], str) and result_bad[0]
+                                         and isinstance(result_bad[1], str)),
+          repr(result_bad)[:120])
+
+    db8.close()
+
     db4.close()
     db.close()
 
