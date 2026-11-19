@@ -6,9 +6,12 @@ Handles search query processing, natural language parsing, and result retrieval.
 import re
 import json
 import difflib
+import logging
 from datetime import datetime, timedelta
 from typing import Dict, List, Optional, Tuple, Any
 from db import SearchDatabase
+
+logger = logging.getLogger(__name__)
 
 
 class SearchEngine:
@@ -134,8 +137,13 @@ class SearchEngine:
             self._search_history = SearchHistory(self.db)
         return self._search_history
     
-    def get_search_suggestions(self) -> 'SearchSuggestions':
-        """Get or create search suggestions manager."""
+    def suggestions_manager(self) -> 'SearchSuggestions':
+        """Get or create search suggestions manager.
+
+        Renamed from ``get_search_suggestions``: the second, shadowing
+        definition below (now ``get_keyword_suggestions``) used to win at
+        class-definition time, making this accessor unreachable.
+        """
         if self._search_suggestions is None:
             from ux_enhancements import SearchSuggestions
             self._search_suggestions = SearchSuggestions(self.db)
@@ -565,26 +573,42 @@ class SearchEngine:
                 results = unique_results
                 total = len(unique_results)
         
-        # Track search in history
+        # Track search in history and count its keywords as popular terms.
+        # Best-effort: tracking must never fail the search itself, but
+        # failures are logged instead of swallowed so defects stay visible.
         try:
             history = self.get_search_history()
             history.add(query, total)
         except Exception:
-            pass  # Don't fail if history tracking fails
+            logger.warning('search history tracking failed for %r', query,
+                           exc_info=True)
+
+        try:
+            sugg_mgr = self.suggestions_manager()
+            for keyword in parsed.get('keywords', []):
+                sugg_mgr.add_popular_term(keyword)
+        except Exception:
+            logger.warning('popular-term tracking failed for %r', query,
+                           exc_info=True)
         
         # Return results (pagination already applied by DB)
         return results, total, parsed
     
-    def get_search_suggestions(self, 
-                               prefix: str, 
+    def get_keyword_suggestions(self,
+                               prefix: str,
                                limit: int = 10) -> List[Dict[str, str]]:
         """
-        Get search suggestions based on prefix.
-        
+        Get static keyword-completion suggestions (date/size/file-type
+        words) for a prefix.
+
+        Renamed from ``get_search_suggestions`` — it previously shadowed the
+        lazy ``suggestions_manager`` accessor of the same name. Dynamic
+        suggestions live in ``get_search_suggestions_for_prefix``.
+
         Args:
             prefix: Partial search query
             limit: Maximum suggestions
-            
+
         Returns:
             List of suggestion dicts with text and type
         """
@@ -622,8 +646,10 @@ class SearchEngine:
     
     def get_search_suggestions_for_prefix(self, prefix: str) -> List[Dict[str, str]]:
         """
-        Get search suggestions based on prefix.
-        
+        Get dynamic search suggestions for a prefix from three sources:
+        indexed content, search history, and counted popular terms.
+        Static keyword completions live in ``get_keyword_suggestions``.
+
         Args:
             prefix: Partial search query
             
@@ -631,42 +657,46 @@ class SearchEngine:
             List of suggestion dicts with text and type
         """
         suggestions = []
+        prefix_lower = prefix.lower()
         
         # Get from indexed content
         try:
-            sugg_mgr = self.get_search_suggestions()
+            sugg_mgr = self.suggestions_manager()
             content_suggestions = sugg_mgr.get_from_indexed_content(prefix)
             suggestions.extend(content_suggestions)
         except Exception:
-            pass
+            logger.warning('indexed-content suggestions failed for %r', prefix,
+                           exc_info=True)
         
         # Get from search history
         try:
             history = self.get_search_history()
             history_suggestions = history.get_recent(10)
             for item in history_suggestions:
-                if item['query'].lower().startswith(prefix.lower()):
+                if item['query'].lower().startswith(prefix_lower):
                     suggestions.append({
                         'text': item['query'],
                         'type': 'history',
                         'category': 'query'
                     })
         except Exception:
-            pass
+            logger.warning('search-history suggestions failed for %r', prefix,
+                           exc_info=True)
         
-        # Get from popular queries
+        # Get from popular queries (counted per search by search() itself)
         try:
-            sugg_mgr = self.get_search_suggestions()
+            sugg_mgr = self.suggestions_manager()
             popular = sugg_mgr.get_popular_terms(10)
             for item in popular:
-                if item['term'].lower().startswith(prefix.lower()):
+                if item['term'].lower().startswith(prefix_lower):
                     suggestions.append({
                         'text': item['term'],
                         'type': 'popular',
                         'category': item['category']
                     })
         except Exception:
-            pass
+            logger.warning('popular-term suggestions failed for %r', prefix,
+                           exc_info=True)
         
         # Remove duplicates
         seen = set()

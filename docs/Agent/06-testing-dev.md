@@ -64,18 +64,19 @@ intended-to-survive behavior (regression-tested where noted).
 ### Dead / unreachable code (candidates for cleanup, harmless today)
 - `content_extractor.py`: BeautifulSoup branch for `.html/.htm/.xml` L196–209 —
   `TEXT_EXTENSIONS` (branch 1) returns first.
-- `search_engine.py`: name collision `get_search_suggestions` L578 shadows the
-  lazy accessor L137 → dynamic suggestion paths are dead (`TypeError` swallowed);
-  `paths` collected in `parse_query` but never filtered on; fuzzy keywords added
-  after `build_fts_query` (info-only); nested `SavedSearches` table name-collides
-  with `saved_searches.py`'s table (unused by UI).
+- `search_engine.py`: fixed (F1) — the `get_search_suggestions` name collision
+  is gone (`suggestions_manager()` accessor + `get_keyword_suggestions()`
+  completer); dynamic suggestion paths reachable, failures logged not swallowed;
+  see `test_ux.py`. Still open: `paths` collected in `parse_query` but never
+  filtered on; fuzzy keywords added after `build_fts_query` (info-only);
+  nested `SavedSearches` table name-collides with `saved_searches.py`'s table
+  (unused by UI).
 - `verboseFC.py`: `export_results_csv`/`export_results_json` (~L230–254) and
   `show_pdf_preview`/`show_file_preview` (~L171–189) never called.
 - `AsyncIndexer.cancel_indexing` cancels a never-assigned attribute (no-op);
   `scan_runner.FULL/FAST/NONE` constants unused by the UI.
 - `index_state` / `index_versions` / `search_cache` tables: created and cleared
   but never written.
-- Nothing calls `SearchSuggestions.add_popular_term` → popular-terms table stays empty.
 
 ### UI-layer notes (see 02-ui-layer.md)
 - Tab variables `main_tab5`/`main_tab6` are assigned in inverted order vs.

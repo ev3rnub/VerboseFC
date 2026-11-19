@@ -243,12 +243,14 @@ created_at_epoch, modified_at_epoch, accessed_at_epoch` — plus `index_name,
 sourcetype, extracted_json` after `ingestion.py` has run its `ALTER`s.
 
 ### Suggestions & feedback
-- `get_search_suggestions(prefix, limit=10)` L578 returns static keyword
-  completions (dates/sizes/file types). ⚠️ **Documented defect:** the lazy manager
-  accessor at L137 shares this name; the later definition wins, so the accessor is
-  unreachable and the `self.get_search_suggestions()` calls inside
-  `get_search_suggestions_for_prefix` (L623) raise `TypeError` swallowed by
-  `except: pass`. Only the history branch of suggestions works.
+- `get_keyword_suggestions(prefix, limit=10)` returns static keyword
+  completions (dates/sizes/file types). Fixed (task F1): this method and the
+  lazy manager accessor `suggestions_manager()` were both named
+  `get_search_suggestions` (the shadowing pair made the accessor unreachable
+  and the `TypeError` inside `get_search_suggestions_for_prefix` invisible);
+  they are now distinct names and all three dynamic sources — indexed
+  content, search history, and counted popular terms — are reachable.
+  Branch failures are logged via the `search_engine` module logger.
 - `highlight_terms(text, terms, max_length=200)` L681 — `<mark>` snippets ±50 chars
   around the first match (currently unused by the UI; `search_page` does its own
   `re.sub` bolding).

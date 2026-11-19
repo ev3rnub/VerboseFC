@@ -167,8 +167,10 @@ Docstring L1–6: `VisualEnhancements` removed 11/05.
   `add_popular_term(term, category='general')` L158–184 upserts
   (`count = count + 1` else insert `suggestion_type='popular'`);
   `get_popular_terms(limit=10)` L186–205. Tables touched: `files`,
-  `search_history`, `search_suggestions`. ⚠️ Nothing in the shipped UI calls
-  `add_popular_term`, so the popular-terms table stays empty.
+  `search_history`, `search_suggestions`. `SearchEngine.search()` feeds
+  `add_popular_term` with each query's parsed keywords (search_engine.py), so
+  repeated keywords accumulate counts in `search_suggestions` (F1 fix; was
+  uncalled and the table permanently empty).
 - `SearchFeedback` L208–384 (presentation only, writes no tables):
   `format_feedback(query, results_count, execution_time, parsed_info=None)` L222–281
   → dict `{query, results_count, execution_time_ms, executed_at: None, suggestions,
