@@ -176,6 +176,24 @@ def main():
     assert names(run('search "tag|end" | head 5')) == []  # no match; must only parse+run
     print("20. unterminated-quote VplError + quoted-pipe-literal ok")
 
+    # 21. sourcetype/extract rm: config commands, not silent report fall-through (F5)
+    r = run_vpl(db, parse_vpl('sourcetype add pngtype exts=png', db))
+    assert 'applied 1' in r.summary, r.summary
+    assert names(run_vpl(db, parse_vpl('where sourcetype==pngtype', db))) == ['photo.png']
+    r = run_vpl(db, parse_vpl('sourcetype rm pngtype', db))
+    assert list(r.df['action']) == ['sourcetype rm pngtype'], r.df
+    assert names(run_vpl(db, parse_vpl('where sourcetype==pngtype', db))) == []
+    assert names(run_vpl(db, parse_vpl('where sourcetype==image', db))) == ['photo.png']
+    r = run_vpl(db, parse_vpl('extract add errtag "(error) timeout"', db))
+    r = run_vpl(db, parse_vpl('search error | fields name, errtag', db))
+    assert list(r.df['errtag']) == ['error'], r.df  # derived column while rule lives
+    r = run_vpl(db, parse_vpl('extract rm errtag', db))
+    r = run_vpl(db, parse_vpl('search error | fields name', db))
+    assert names(r) == ['app.log'], names(r)
+    st2 = run_vpl(db, parse_vpl('sourcetype 2', db))
+    assert len(st2.df) == 2, st2.df  # `sourcetype <N>` is still the report form
+    print("21. sourcetype/extract rm + report form ok")
+
     for bad, why in [
         ('frobnicate x', 'unknown command'),
         ('where color==red', 'unknown field'),
@@ -184,6 +202,12 @@ def main():
         ('head 5', 'needs search/where'),
         ('index frobnicate', 'bad index subcommand'),
         ('sourcetypes abc', 'bad limit'),
+        ('sourcetype frobnicate x', 'bad sourcetype subcommand'),
+        ('extract drop x', 'bad extract subcommand'),
+        ('sourcetype rm', 'sourcetype rm without a name'),
+        ('extract rm', 'extract rm without a name'),
+        ('sourcetype rm nosuch', 'unknown sourcetype name'),
+        ('extract rm nosuch', 'unknown extraction name'),
     ]:
         try:
             run(bad)

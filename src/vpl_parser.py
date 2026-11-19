@@ -18,6 +18,10 @@ Grammar (stages joined by '|'):
     sourcetypes [N]             distinct file types/extensions with counts (top N)
     fieldsummary [N]            available fields: distinct values + coverage %
 
+    Config (mutate ingestion rules, then re-derive every row):
+    sourcetype rm <name>        remove a sourcetype rule (also: remove/delete)
+    extract rm <name>           remove a field-extraction rule (also: remove/delete)
+
 Example:
     search "quarterly report" not draft
     | where ext==pdf and size>1mb and modified>7d
@@ -161,6 +165,14 @@ class SourcetypeAddStage:
 class ExtractAddStage:
     def __init__(self, name: str, regex: str, sourcetype: str):
         self.name, self.regex, self.sourcetype = name, regex, sourcetype
+
+class SourcetypeRmStage:
+    def __init__(self, name: str):
+        self.name = name
+
+class ExtractRmStage:
+    def __init__(self, name: str):
+        self.name = name
 
 
 # --- helpers ----------------------------------------------------------------
@@ -498,6 +510,20 @@ def _parse_extract_add(body: str) -> ExtractAddStage:
     return ExtractAddStage(name, regex, sourcetype)
 
 
+def _parse_sourcetype_rm(body: str) -> SourcetypeRmStage:
+    name = body.strip().lower()
+    if not name:
+        raise VplError("sourcetype rm: expected 'sourcetype rm <name>'")
+    return SourcetypeRmStage(name)
+
+
+def _parse_extract_rm(body: str) -> ExtractRmStage:
+    name = body.strip().lower()
+    if not name:
+        raise VplError("extract rm: expected 'extract rm <name>'")
+    return ExtractRmStage(name)
+
+
 # --- pipeline parse -----------------------------------------------------------
 
 def _dispatch_index(body: str):
@@ -519,8 +545,14 @@ def _dispatch_sourcetype(body: str):
     rest = sub[1] if len(sub) > 1 else ''
     if cmd == 'add':
         return _parse_sourcetype_add(rest)
-    # bare `sourcetypes [N]` (registered under the plural name)
-    return _parse_sourcetypes(body)
+    if cmd in ('rm', 'remove', 'delete'):
+        return _parse_sourcetype_rm(rest)
+    # `sourcetype [N]` and `sourcetype <digits>` mean the sourcetype report
+    # (same as the plural `sourcetypes`); anything else is an unknown sub.
+    if cmd == '' or cmd.isdigit():
+        return _parse_sourcetypes(body)
+    raise VplError(f"sourcetype: unknown subcommand '{cmd}' "
+                   "(add | rm | <N> for the sourcetype report)")
 
 
 def _dispatch_extract(body: str):
@@ -529,7 +561,10 @@ def _dispatch_extract(body: str):
     rest = sub[1] if len(sub) > 1 else ''
     if cmd == 'add':
         return _parse_extract_add(rest)
-    raise VplError("extract: expected 'extract add <name> \"regex\" [sourcetype=…]'")
+    if cmd in ('rm', 'remove', 'delete'):
+        return _parse_extract_rm(rest)
+    raise VplError("extract: expected 'extract add <name> \"regex\" "
+                   "[sourcetype=…]' or 'extract rm <name>'")
 
 
 _STAGE_PARSERS = {
@@ -542,7 +577,8 @@ _STAGE_PARSERS = {
 }
 
 # Commands that mutate ingestion config (run at execute time, not query time).
-_CONFIG_STAGES = (IndexAddStage, IndexRmStage, SourcetypeAddStage, ExtractAddStage)
+_CONFIG_STAGES = (IndexAddStage, IndexRmStage, SourcetypeAddStage, SourcetypeRmStage,
+                  ExtractAddStage, ExtractRmStage)
 
 
 def parse_vpl(query: str, db=None) -> list:
@@ -594,7 +630,7 @@ def _build_base(stages: list, ctx: _Ctx = None):
 
 def add_time_range(stages: list, min_epoch, max_epoch) -> list:
     """Append a modified-time range (from the time picker) to a pipeline.
-    Config pipelines (index add/rm, sourcetype add, extract add) ignore it."""
+    Config pipelines (index add/rm, sourcetype add/rm, extract add/rm) ignore it."""
     if any(isinstance(s, _CONFIG_STAGES) for s in stages):
         return stages
     out = list(stages)
@@ -708,9 +744,15 @@ def _run_config(db, cfg: list) -> VplResult:
             elif isinstance(s, SourcetypeAddStage):
                 store.add_sourcetype(s.name, s.exts, s.path_contains, s.content_regex)
                 actions.append(f"sourcetype add {s.name}")
+            elif isinstance(s, SourcetypeRmStage):
+                store.delete_sourcetype(_sourcetype_id(store, s.name))
+                actions.append(f"sourcetype rm {s.name}")
             elif isinstance(s, ExtractAddStage):
                 store.add_field(s.name, s.regex, s.sourcetype)
                 actions.append(f"extract add {s.name}")
+            elif isinstance(s, ExtractRmStage):
+                store.delete_field(_field_id(store, s.name))
+                actions.append(f"extract rm {s.name}")
         stats = store.reindex_all()
     except IngestionError as e:
         raise VplError(str(e))
@@ -728,10 +770,24 @@ def _index_id(store, name: str) -> int:
     raise VplError(f"index rm: no index named '{name}'")
 
 
+def _sourcetype_id(store, name: str) -> int:
+    for r in store.list_sourcetypes():
+        if r['name'] == name:
+            return r['id']
+    raise VplError(f"sourcetype rm: no sourcetype named '{name}'")
+
+
+def _field_id(store, name: str) -> int:
+    for r in store.list_fields():
+        if r['name'] == name:
+            return r['id']
+    raise VplError(f"extract rm: no extraction named '{name}'")
+
+
 def run_vpl(db, stages: list, default_limit: int = DEFAULT_LIMIT) -> VplResult:
     """Translate the parsed pipeline to SQL and run it against the index."""
-    # Config commands (index add/rm, sourcetype add, extract add) mutate the
-    # ingestion settings, then recompute derived columns and report.
+    # Config commands (index add/rm, sourcetype add/rm, extract add/rm) mutate
+    # the ingestion settings, then recompute derived columns and report.
     cfg = [s for s in stages if isinstance(s, _CONFIG_STAGES)]
     if cfg:
         return _run_config(db, cfg)
