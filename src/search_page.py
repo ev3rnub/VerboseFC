@@ -19,13 +19,14 @@ import streamlit as st
 from file_actions import open_path, reveal_path
 from saved_searches import (TIME_RANGES, SavedSearchStore, SchedulerThread,
                             time_range_bounds)
-from vpl_parser import (ExtractAddStage, FieldSummaryStage, IndexAddStage,
+from vpl_parser import (BucketStage, ExtractAddStage, FieldSummaryStage, IndexAddStage,
                         IndexesStage, IndexRmStage, SearchStage, SourcetypeAddStage,
-                        SourcetypesStage, StatsStage, VplError, WhereStage,
+                        SourcetypesStage, StatsStage, TimechartStage, VplError, WhereStage,
                         add_time_range, parse_vpl, run_vpl, vpl_count,
                         vpl_field_counts, vpl_timeline)
 
-VPL_STARTS = ('search ', 'where ', 'stats ', 'sort ', 'head ', 'fields ',
+VPL_STARTS = ('search ', 'where ', 'stats ', 'sort ', 'head ', 'tail ', 'top ',
+              'fields ', 'bucket ', 'timechart',
               'sourcetypes', 'sourcetype ', 'fieldsummary', 'index ', 'indexes',
               'extract ')
 
@@ -54,7 +55,8 @@ def _to_pipeline(q: str) -> str:
 def _highlight_terms(q: str):
     """Words worth bolding in previews (skip commands and stopwords)."""
     skip = set(VPL_STARTS) | {'and', 'or', 'not', 'by', 'as', 'count', 'sum',
-                              'avg', 'min', 'max', 'contains', 'head', 'fields',
+                              'avg', 'min', 'max', 'contains', 'head', 'tail', 'top',
+                              'bucket', 'timechart', 'fields',
                               'stats', 'sort', 'where', 'search', 'list',
                               'sourcetypes', 'sourcetype', 'fieldsummary', 'index',
                               'indexes', 'add', 'rm', 'remove', 'delete', 'extract'}
@@ -234,10 +236,11 @@ def _field_sidebar(db, out: dict):
 
 def _is_report(out: dict) -> bool:
     """True when the pipeline ends in a report/config command (stats,
-    sourcetypes, fieldsummary, index list, index add/rm, sourcetype add,
-    extract add) — those return summary rows, not files."""
+    sourcetypes, fieldsummary, bucket, timechart, index list, index add/rm,
+    sourcetype add, extract add) — those return summary rows, not files."""
     return any(isinstance(s, (StatsStage, SourcetypesStage, FieldSummaryStage,
-                              IndexesStage, IndexAddStage, IndexRmStage,
+                              IndexesStage, BucketStage, TimechartStage,
+                              IndexAddStage, IndexRmStage,
                               SourcetypeAddStage, ExtractAddStage))
                for s in out['stages'])
 
