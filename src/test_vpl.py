@@ -264,6 +264,15 @@ def main():
     assert list(r.df['action']) == ['sourcetype rm pngtype'], r.df
     assert names(run_vpl(db, parse_vpl('where sourcetype==pngtype', db))) == []
     assert names(run_vpl(db, parse_vpl('where sourcetype==image', db))) == ['photo.png']
+    # duplicate-add (the table has no unique constraint): rm must clear EVERY
+    # rule row with the name — pre-fix it deleted only the first row, leaving
+    # the duplicate rule active so `where sourcetype==…` still found the file.
+    run_vpl(db, parse_vpl('sourcetype add dupetype exts=png', db))
+    run_vpl(db, parse_vpl('sourcetype add dupetype exts=png', db))
+    r = run_vpl(db, parse_vpl('sourcetype rm dupetype', db))
+    assert names(run_vpl(db, parse_vpl('where sourcetype==dupetype', db))) == [], \
+        names(run_vpl(db, parse_vpl('where sourcetype==dupetype', db)))
+    assert names(run_vpl(db, parse_vpl('where sourcetype==image', db))) == ['photo.png']
     r = run_vpl(db, parse_vpl('extract add errtag "(error) timeout"', db))
     r = run_vpl(db, parse_vpl('search error | fields name, errtag', db))
     assert list(r.df['errtag']) == ['error'], r.df  # derived column while rule lives

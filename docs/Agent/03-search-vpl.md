@@ -135,7 +135,10 @@ is wrapped as `(<match>)` and bound as the FTS5 `MATCH ?` argument — users get
   ⚠️ the regex is matched against the `file_type` display string, not file content
   (see 04-data-layer.md).
 - `sourcetype rm <name>` / `extract rm <name>` (also `remove`/`delete`) — remove
-  the named rule, then `reindex_all()` re-derives index/sourcetype/extracted_json.
+  **every** rule row with that name (`delete_sourcetype_by_name`/`delete_field_by_name`
+  delete by name, no LIMIT 1 — duplicate adds create several rows), then
+  `reindex_all()` re-derives index/sourcetype/extracted_json (one re-derive per
+  pipeline). Unknown name → VplError.
   `_dispatch_sourcetype`: `add` | `rm|remove|delete` | empty or numeric arg
   (report form, so `sourcetype 5` ≡ `sourcetypes 5`); any other sub → VplError
   (the old silent fall-through to the sourcetypes report was the F5 defect).
