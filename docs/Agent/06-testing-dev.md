@@ -113,14 +113,17 @@ intended-to-survive behavior (regression-tested where noted).
   wrote them).
 
 ### UI-layer notes (see 02-ui-layer.md)
-- Tab variables `main_tab5`/`main_tab6` are assigned in inverted order vs.
-  display — cosmetic naming trap only.
+- Tab variables `main_tab5`/`main_tab6` now match display position (5th =
+  Database, 6th = Watch) after F15 renamed the inverted pair.
 - `_is_report(query)` checks *any* report stage, not the last stage.
-- Duplicate `key="ev_csv"` in Database tab (harmless: single render path at a time).
-- `_test_regex` uses private `db._get_connection()` (accept regex against the
-  `file_type` string, matching the quirk above).
-- Scan completion handler is guarded by ad-hoc `controller._handled` attribute
-  (`verboseFC.py` ~L494).
+- The Events-tab CSV buttons use unique keys `ev_csv` (report) and
+  `ev_csv_results` (files) — branches are mutually exclusive anyway.
+- `_test_regex` (ingestion_page) tests the regex against indexed
+  `full_content` — NOT `file_type` (unlike the content_regex quirk above) —
+  through the public `db.read_query()` helper, not `db._get_connection()`.
+- Scan completion handler is guarded by `ScanController.claim_finished()`
+  (one-shot, lock-protected), replacing the ad-hoc `controller._handled`
+  attribute previously set from UI code (`verboseFC.py`).
 
 ## 4. Conventions observed in the codebase
 

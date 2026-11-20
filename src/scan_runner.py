@@ -113,6 +113,7 @@ class ScanController:
         self.done = 0
         self.total = 0
         self.current = ""
+        self._results_handled = False  # one-shot scan-completion guard
 
     # ---- controls ----
 
@@ -128,6 +129,7 @@ class ScanController:
         self.done = 0
         self.total = 0
         self.current = ""
+        self._results_handled = False
         self.status = "running"
         self.phase = "walk"
         self.thread = threading.Thread(
@@ -158,6 +160,20 @@ class ScanController:
 
     def is_active(self) -> bool:
         return self.status in ("running", "paused", "cancelling")
+
+    def claim_finished(self) -> bool:
+        """One-shot guard for the UI's scan-completion handler.
+
+        Returns True exactly once per scan — the first call after the scan
+        has left the active states — then False forever. Lets the UI run
+        its "scan finished" block (collect results, toasts) on a rerun
+        without poking at ad-hoc attributes from UI code.
+        """
+        with self._lock:
+            if self._results_handled:
+                return False
+            self._results_handled = True
+            return True
 
     def snapshot(self) -> Dict:
         """Thread-safe copy of progress state for the UI."""

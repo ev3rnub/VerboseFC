@@ -426,7 +426,7 @@ def _events_tab(db, out: dict):
             st.write("")
             st.write("")
             st.download_button("⬇️ CSV", csv_b, "search_results.csv", "text/csv",
-                               key="ev_csv", width='stretch')
+                               key="ev_csv_results", width='stretch')
         with e2:
             st.write("")
             st.write("")
