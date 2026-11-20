@@ -75,5 +75,18 @@ def main():
         os.unlink(app_path)
 
 
+def run():
+    """F14 harness wrapper: ONE call-through point for this suite.
+
+    The checks are assert-based, so calling main() here propagates any
+    failed assertion to pytest exactly as it aborts the plain-script run.
+    """
+    main()
+
+
+def test_script():
+    run()
+
+
 if __name__ == '__main__':
     main()

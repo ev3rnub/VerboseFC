@@ -3,7 +3,9 @@ Search history for the Search tab.
 
 Phase-3 drafts that the shipped UI never adopted (AdvancedSearch, SearchCache,
 IncrementalIndexer, FullRollback) were removed on 11/05 rather than left as
-unreachable code; their tables are still created in db.py for older index files.
+unreachable code; the empty tables they reserved (search_cache, index_state,
+index_versions) are now dropped from older index files by a db.py schema
+migration.
 """
 
 import hashlib
@@ -38,7 +40,7 @@ class SearchHistory:
                 query TEXT NOT NULL,
                 timestamp TEXT NOT NULL,
                 result_count INTEGER DEFAULT 0,
-                category TEXT,
+                query_type TEXT,
                 query_hash TEXT UNIQUE
             )
         ''')
@@ -59,7 +61,7 @@ class SearchHistory:
         """
         cursor = self.db._get_connection().cursor()
         cursor.execute('''
-            INSERT INTO search_history (query, timestamp, result_count, category, query_hash)
+            INSERT INTO search_history (query, timestamp, result_count, query_type, query_hash)
             VALUES (?, ?, ?, ?, ?)
             ON CONFLICT(query_hash) DO UPDATE SET
                 timestamp = excluded.timestamp,
@@ -87,7 +89,7 @@ class SearchHistory:
         """
         cursor = self.db._get_connection().cursor()
         cursor.execute('''
-            SELECT id, query, result_count, timestamp, category
+            SELECT id, query, result_count, timestamp, query_type
             FROM search_history
             ORDER BY timestamp DESC
             LIMIT ?
@@ -104,7 +106,7 @@ class SearchHistory:
         """
         cursor = self.db._get_connection().cursor()
         cursor.execute('''
-            SELECT id, query, result_count, timestamp, category
+            SELECT id, query, result_count, timestamp, query_type
             FROM search_history
             ORDER BY timestamp DESC
         ''')

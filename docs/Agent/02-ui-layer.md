@@ -9,16 +9,18 @@ All Streamlit; remember that the whole script re-runs on every interaction and
 ### Constants (L33–43)
 - `PERSISTENT_DB_PATH = Path.home()/".verbosefc"/"verbosefc_index.db"`
 - `FAST_HASH_LIMIT = 1024*1024` (1 MB)
-- `MAX_PDF_PREVIEW_BYTES = 20*1024*1024`
-- `DUP_GROUPS_SHOWN = 100`, `DISKMAP_MAX_ROWS = 2000`
+- `DUP_GROUPS_SHOWN = 100`, `DISKMAP_MAX_ROWS = 2000` (`MAX_PDF_PREVIEW_BYTES`
+  deleted in F12 with the PDF preview helper)
 
 ### Function index
-`_dup_group_key` L45 · `_clear_duplicate_keepers` L57 · `_scan_is_running` L64 ·
-`render_disk_map` L72 · `export_results_csv` L172 · `export_results_json` L177 ·
-`show_pdf_preview` L182 · `show_file_preview` L203 · `get_resolved_path` L250 ·
-`_PICKER_SNIPPET` L261 · `pick_folder_dialog` L278 · `main` L315 (entry at L1249).
-`export_results_csv/_json` and both preview helpers are **dead code** (never called
-by the live UI; CSV export happens inline in `search_page.py` / File List).
+`_dup_group_key` L41 · `_clear_duplicate_keepers` L53 · `_scan_is_running` L60 ·
+`render_disk_map` L68 · `get_resolved_path` L174 (F12 deleted the four dead
+helpers that used to sit between them: `export_results_csv`/`_json`,
+`show_pdf_preview`/`show_file_preview`) · `_PICKER_SNIPPET` L185 ·
+`pick_folder_dialog` L202 · `main` L239 (entry at L1276).
+Export and preview now live in `search_page.py`: `_export_payloads` feeds the
+CSV+JSON `st.download_button` pair beside every result table; `_page_previews`
+(with `_match_snippet`) builds the events tab's match-centred previews.
 
 ### Sidebar (L319–383, header "Settings")
 | Widget | Label / key | Default | Notes |
@@ -64,7 +66,8 @@ Phase labels 🚶 Walking / 🔐 Hashing / 📚 Indexing; status running/PAUSED/
 disabled rules per status; unconditional `time.sleep(0.4); st.rerun()` → ~2.5 reruns/s poll.
 
 ### Scan completion (L485–516)
-Guarded by ad-hoc attribute `controller._handled` (L487). Writes
+Guarded by the one-shot `controller.claim_finished()` (L485) — consumed once per
+finished scan, re-armed by `start()`. Writes
 `session_state['scan_results'] = pd.DataFrame(controller.results)`, `scan_root`,
 `index_stats`; calls `_clear_duplicate_keepers()`. Success line reports files,
 indexed count, content-extracted count, unchanged-skipped; `content_skipped` and
@@ -72,9 +75,9 @@ indexed count, content-extracted count, unchanged-skipped; `content_skipped` and
 
 ### Main tabs (L520–535)
 `st.tabs(["📁 File Explorer", search_label, "📥 Ingestion", "📊 Storage", "🗄️ Database", alert_label])`
-unpacked into `main_tab1, main_tab2, main_tab3, main_tab4, main_tab6, main_tab5` —
-**variable names main_tab5/main_tab6 are inverted vs. display position** (6th tab is
-Watch in `main_tab5`, 5th is Database in `main_tab6`).
+unpacked into `main_tab1, main_tab2, main_tab3, main_tab4, main_tab5, main_tab6` —
+variable names match display position (5th tab is Database in `main_tab5`,
+6th is Watch in `main_tab6`).
 Badges: Watch tab label shows unacknowledged alert count (`db.get_unacknowledged_alert_count()`);
 Search tab label shows unseen scheduled runs (`saved_store.unseen_runs(sched_seen_id)`).
 `SavedSearchStore` / `IngestionStore` are rebuilt only when `store_db_path != db_path`.
@@ -99,24 +102,31 @@ Sub-tabs `["📄 File List", "👯 Duplicates", "🌳 Tree View"]`.
   The `(moved, missing, failed, messages)` report rides to the next render in
   `mv_apply_note` and prints above the table; `mover_files`/`mover_confirm` are
   popped on apply so the next batch needs a fresh pick + tick.
-- Duplicates (L586–769): hash column preference **sha256 → md5** (first with any
-  non-empty value). `fast_hash_used` ⇒ group key = `[hash_col, 'size_bytes']` and a
-  false-positive caveat note. Action radio `["Move to Trash","Move to backup folder"]`
-  + "Backup folder" text (default `~/verbosefc_backups`). Only the first 100 groups
-  (`DUP_GROUPS_SHOWN`) are actionable.
-  Per group (`st.expander`): per-copy table (path, size, truncated hash `h[:12]+'…'`,
-  modified), `st.radio("Keep this copy", …, key=f"dupkeep_{gkey}")` — default keeper
-  is the **oldest** (`modified_at_epoch.idxmin()`), `st.checkbox("Act on this group…",
+- Duplicates (L696–896): groups come **from the index DB** (F9) — every render
+  re-queries `duplicates.find_duplicate_groups(db, fast_hash=fast_mode,
+  return_files=True)` over the whole index, so the tab works on a fresh restart
+  with no re-scan; an empty DB shows the scan hint, a hashless DB the hashing
+  hint (both skip the tab). `fast_hash_used` ⇒ group key `(hash, size_bytes)` +
+  the false-positive caveat note. Action radio `["Move to Trash","Move to backup
+  folder"]` + "Backup folder" text (default `~/verbosefc_backups`). Only the
+  first 100 groups (`DUP_GROUPS_SHOWN`) are actionable. Per group
+  (`st.expander`): per-copy table (path, size, truncated hash `h[:12]+'…'`,
+  modified) built from `group['files']`,
+  `st.radio("Keep this copy", …, key=f"dupkeep_{gkey}")` — default keeper is the
+  **oldest** copy (None mtimes sort last), `st.checkbox("Act on this group…",
   key=f"dupgrp_{gkey}")`. Group key `gkey = sha1('|'.join(sorted(paths)))[:12]`
-  (content-based, survives list changes).
-  Confirmation: `dup_confirm` checkbox + tally from populated `dupgrp_*` keys +
-  **🚚 Apply to selected groups** (`dup_apply`). Nested `_apply_duplicate_groups()`
-  L660: validates keeper against group labels *and* `df.index`;
-  `duplicate_mover_targets(paths, keeper)` guards the keeper; moves via
-  `move_to_trash` / `backup_move(path, backup_root, scan_root)`; removes moved rows
-  by filtering (not dropping by label) to keep other groups' labels valid; report via
-  `dup_apply_note` popped on next render.
-- Collisions (L762): `groupby('name')[hash_col].nunique() > 1`.
+  (membership-based: a group whose copies changed gets a new key, so a stale
+  keeper/action selection can never act on a different group's copies).
+  Confirmation: `dup_confirm` checkbox + tally over *this render's* group keys +
+  **🚚 Apply to selected groups** (`dup_apply`). Nested `_apply_duplicate_groups()`:
+  resolves the keeper by **path** (the radio value is the path now, not a row
+  label); `duplicate_mover_targets(paths, keeper)` skips the whole group when the
+  keeper does not resolve; moves via `move_to_trash` / `backup_move(path,
+  backup_root, scan_root)`; each moved path leaves the results frame (filter)
+  **and** the index (`db.delete_file_by_path`) so moved ghosts stay gone; the
+  re-query on rerun needs no keep-key clearing, keys that did act are popped.
+- Collisions (L886–896): `groupby('name')[hash_col].nunique() > 1` (still
+  frame-based; skipped when the frame has no usable hash column).
 - Tree View (L771): built from the in-memory `df['full_path']` (no second walk),
   `render_tree` L786 sorts dirs first, `st.code(..., height=600)`.
 
@@ -138,7 +148,7 @@ hovertemplate. Drill UI (chart clicks are not captured in vanilla Streamlit):
 selectbox of top-30 children + **⬅ Up one level** + **🏠 Root**, each sets
 `diskmap_path` + rerun.
 
-### Tab 6 (var `main_tab5`) — Watch (L875–1008)
+### Tab 6 (var `main_tab6`) — Watch (L875–1008)
 State: `watch_paths` list, `watcher` (FolderWatcher or None), `picked_watch`.
 Row: "Folder to watch" text + **📁 Browse…** + **➕ Add folder** (validates dir,
 dedupes, live `watcher.watch(p)`). **🟢 Start monitoring** builds
@@ -149,7 +159,7 @@ Alerts render in a nested `@st.fragment(run_every=3.0)` (`alerts_section` L983):
 "Unacknowledged only" checkbox, `db.get_alerts(limit=200, include_acknowledged=…)`,
 metrics, **✔ Acknowledge all**, **🧹 Clear all alerts**.
 
-### Tab 5 (var `main_tab6`) — Database (L1011–1246)
+### Tab 5 (var `main_tab5`) — Database (L1011–1246)
 `collect_db_stats(db_path)` from `db_stats.py` (see 05-services). Headline metrics
 File size / Actual used / Free (reusable) / Integrity / Journal mode; row counts for
 `files, content, search_history, watch_alerts`. Sub-tabs
@@ -222,7 +232,10 @@ Constants: `VPL_STARTS` L28 (prefixes that mean "already a pipeline");
   `stages = add_time_range(parse_vpl(_to_pipeline(query), db), lo, hi)`.
   `_base_stages` L190 filters to `SearchStage|WhereStage` — used for counts,
   timeline, field counts, stats. `_highlight_terms` L54: words `[A-Za-z0-9']{3,}`
-  minus VPL commands/stopwords (used to bold previews via `re.sub`).
+  from the search stage only (text before the first unquoted `|`), minus VPL
+  commands/stopwords → `search_out['terms']`. F12's `_match_snippet` centres
+  on and bolds that list inside the ±50-char window. Where-clause field names
+  are not in the list, so they cannot pull the window off the search hit.
 - `_field_sidebar` L212: per `SELECTED_FIELDS`, `vpl_field_counts(db, stages, field,
   limit=10)` → buttons `"{value}  {n}"` (keys `drill_{field}_{value}`) whose callback
   `_append_to_query` (L195) appends ` | where {field}=="{value}"` and sets `_q_hit`.
@@ -233,7 +246,8 @@ Constants: `VPL_STARTS` L28 (prefixes that mean "already a pipeline");
   wording and Events layout.
 - `_events_tab` L245: report → `st.dataframe` + CSV (`vpl_report.csv`). Files →
   pagination (`ev_per_page` 20/50/100, `ev_page`), CSV (`search_results.csv`;
-  duplicate key `ev_csv` is harmless — branches are mutually exclusive), per row:
+  keys `ev_csv` (report) / `ev_csv_results` (files) — unique; branches are
+  mutually exclusive anyway), per row:
   modified timestamp caption, `**name** · size · ext · category`, path,
   `st.expander("▸")` with `st.json` subset + **📂 Open** / **📍 Reveal** /
   **🗑 Remove from results** (`ev_rm_{page}_{i}` mutates `search_out['df']` in place),
@@ -253,7 +267,7 @@ Constants: `VPL_STARTS` L28 (prefixes that mean "already a pipeline");
 
 ### Session-state keys (search_page.py)
 `sched_thread, time_range_pick, tr_from, tr_to, q_area_h, vpl_query, _q_hit,
-search_out, ev_per_page, ev_page, ev_csv, ev_open_/ev_reveal_/ev_rm_<page>_<i>,
+search_out, ev_per_page, ev_page, ev_csv, ev_csv_results, ev_open_/ev_reveal_/ev_rm_<page>_<i>,
 drill_<field>_<value>, save_name, save_query, sched_<id>, run_<id>, del_<id>, hist_<id>`.
 
 ## 3. `ingestion_page.py` — the Ingestion tab
@@ -274,7 +288,9 @@ drill_<field>_<value>, save_name, save_query, sched_<id>, run_<id>, del_<id>, hi
 - Field Extractions L171: field name, optional sourcetype filter, regex needing one
   capture group; `store.add_field` + `_apply`.
 - Regex tester `_test_regex` L226: validates (empty / `re.error` / <1 group), then
-  **private API** `db._get_connection()` — `SELECT f.name, c.full_content FROM files f
+  the **public read-only helper** `db.read_query()` (installs a per-call SQLite
+  authorizer that denies write/DDL action codes, so `WITH`-prefixed DML cannot
+  run through it) — `SELECT f.name, c.full_content FROM files f
   JOIN content c ON c.file_id = f.id LIMIT 2000`, first match per row, hits capped 15,
   each `{file, value=m.group(1), context=±30 chars}`; results via `ingest_test_hits`.
 - `IngestionError` anywhere → `_err` writes `❌ {e}` to `ingest_msg` + rerun.

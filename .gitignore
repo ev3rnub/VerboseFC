@@ -89,3 +89,4 @@ temp/
 *.db
 verboseFC_*.db
 IDEA.md
+.worktrees/

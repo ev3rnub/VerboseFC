@@ -12,7 +12,7 @@ src/
 ├── search_page.py        # Search tab UI (VPL front-end)
 ├── ingestion_page.py     # Ingestion tab UI
 ├── vpl_parser.py         # VPL language: parser + SQL translation + aggregation helpers
-├── search_engine.py      # Natural-language keyword engine (history, fuzzy, metadata filters)
+├── search_engine.py      # History + suggestions substrate (plain whole-word search())
 ├── db.py                 # SearchDatabase: schema, FTS5, alerts, upsert — single schema owner
 ├── indexer.py            # FileIndexer: extract + hash + upsert pipeline (thread pool)
 ├── content_extractor.py  # ContentExtractor: text extraction + categorization
@@ -58,8 +58,10 @@ Sidebar: Base Path + options
    └─ ScanController.start(root, depth, workers, hash_opts, index_fn)
         1. walk  : os.walk, depth + SKIP_DIRS/SKIP_NAMES pruning → file_list (reused!)
         2. hash  : scan_worker per file (md5/sha256, optional 1 MB fast prefix) → results
-        3. index : FileIndexer.index_files(file_list, skip_unchanged=persistent)
-             per file: stat → hashes (again, see note) → categorize →
+        3. index : FileIndexer.index_files(file_list, skip_unchanged=persistent,
+                 scan_hashes=…) — reuses the file list AND the phase-2 hashes
+             per file: stat → hashes (reused from phase 2 when present, see note)
+             → categorize →
              ContentExtractor.extract_content (caps: 10 MB file / 2 MB read / 500k chars)
              → db.insert_file (files upsert + FTS5 content row)
    └─ UI states: scan_results DataFrame, scan_root, index_stats
@@ -67,9 +69,16 @@ Sidebar: Base Path + options
         └─ Search / Ingestion / Watch read the DB
 ```
 
-Note: hashing happens in **both** the scan phase (for the duplicates DataFrame) and
-the indexer phase (stored per row). The single *walk* is the optimization —
-`index_files` reuses `file_list` rather than re-walking.
+Note: hashing runs **once** per file. `ScanController._run` collects the phase-2
+hashes into a `{path: (md5, sha256)}` map and hands it to `index_fn` as a
+`scan_hashes=` kwarg (only when `inspect.signature` says the callback accepts it,
+so old 4-arg `index_fn`s keep working); `FileIndexer.index_files` stores those
+instead of re-reading bytes. Both phases are configured from the same
+hash_md5/hash_sha256/fast-prefix settings, so a reused hash is byte-identical to
+a recomputed one and the Duplicates view's sha256 (+ fast-mode size) group keys
+are unchanged. A standalone `index_files()`/`index_file()` call (watchlist,
+`index_directory`, tests) gets no scan map and hashes on its own as before.
+The single *walk* stays too — `index_files` reuses `file_list` rather than re-walking.
 
 - **Skip-unchanged:** with Persistent Index on, `index_files` drops files whose
   stored `modified_at_epoch` matches the current mtime within 1e-6 s.
@@ -86,18 +95,19 @@ the indexer phase (stored per row). The single *walk* is the optimization —
    config stages (`index add`, `extract add`, …) mutate `IngestionStore` rules and
    re-derive rows in place. Aggregation helpers (`vpl_count`, `vpl_field_counts`,
    `vpl_timeline`) power the sidebar/timeline/statistics.
-2. **Keyword engine (`search_engine.py`)** — `parse_query` understands quotes,
-   AND/OR/NOT, date words, size words, type aliases; applies metadata filters in
-   Python over FTS rows, falls back to metadata-only search; owns history,
-   suggestions and feedback plumbing. The live Search tab calls it mainly for
-   history; the VPL path bypasses its parser. (Several of its fuzzy/suggestion
-   features are dead code — see 03 and 06.)
+2. **Substrate (`search_engine.py`)** — since F2 it parses nothing: `search()`
+   ANDs the query's raw words (3+ chars) into one FTS5 MATCH, then feeds
+   history and popular-term counting. The retired NL layer (date/size/path
+   keyword extraction, fuzzy matching, proximity `NEAR()`, metadata-only
+   fallback) never reached real results: fuzzy terms were added *after* the
+   FTS query was built and `paths` fed no filter. Filtering semantics belong
+   to VPL (`where size>1mb`, `ext==…`). See 03 and 06.
 
 ## Data ownership
 
 | Owner | Objects |
 |---|---|
-| `db.py` | `files`, FTS5 `content`, `tags`, `search_history`, reserved `index_state/index_versions/search_cache`, `search_suggestions`, `watch_alerts` + indexes; FTS `file_id UNINDEXED` migration |
+| `db.py` | `files`, FTS5 `content`, `tags`, `search_history` (`query_type` column), `search_suggestions`, `watch_alerts` + indexes; migrations: FTS `file_id UNINDEXED` rebuild, drop retired `index_state/index_versions/search_cache`, `category`→`query_type` rename |
 | `ingestion.py` | `ALTER TABLE files ADD COLUMN index_name/sourcetype/extracted_json`, `ingest_indexes`, `ingest_sourcetypes`, `ingest_fields`, `idx_files_index/styp` |
 | `saved_searches.py` | `saved_searches`, `scheduled_runs` |
 | `enhanced_features.py` | re-declares `search_history` (identical to `db.py`) |

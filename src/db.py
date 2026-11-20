@@ -3,11 +3,47 @@ Database operations module for Phase 1.
 Handles SQLite database creation and operations for the search index.
 """
 
+import re
 import sqlite3
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 import threading
+
+
+def _auth_code(name: str, literal: int) -> int:
+    """Authorizer action code, read from the sqlite3 module when it exposes
+    the constant (3.12+), otherwise the stable C value from sqlite3.h."""
+    value = getattr(sqlite3, name, literal)
+    return int(getattr(value, 'value', value))
+
+
+# Write / schema-change authorizer action codes. A WITH-prefixed DML statement
+# fires at least one of these while SQLite plans it, which is what lets the
+# per-call authorizer in read_query() refuse writes that a prefix check misses.
+# Read-side codes (READ 20, SELECT 21, PRAGMA 19, FUNCTION 31, RECURSIVE 33 —
+# FTS5 MATCH/bm25 fire them, and FTS also probes shadow tables via READ) are
+# deliberately NOT denied here: denying them would break every FTS5 read.
+_DENY_ACTIONS = frozenset(_auth_code(name, code) for name, code in (
+    ('SQLITE_CREATE_INDEX', 1), ('SQLITE_CREATE_TABLE', 2),
+    ('SQLITE_CREATE_TEMP_INDEX', 3), ('SQLITE_CREATE_TEMP_TABLE', 4),
+    ('SQLITE_CREATE_TEMP_TRIGGER', 5), ('SQLITE_CREATE_TEMP_VIEW', 6),
+    ('SQLITE_CREATE_TRIGGER', 7), ('SQLITE_CREATE_VIEW', 8),
+    ('SQLITE_DELETE', 9), ('SQLITE_DROP_INDEX', 10), ('SQLITE_DROP_TABLE', 11),
+    ('SQLITE_DROP_TEMP_INDEX', 12), ('SQLITE_DROP_TEMP_TABLE', 13),
+    ('SQLITE_DROP_TEMP_TRIGGER', 14), ('SQLITE_DROP_TEMP_VIEW', 15),
+    ('SQLITE_DROP_TRIGGER', 16), ('SQLITE_DROP_VIEW', 17),
+    ('SQLITE_INSERT', 18), ('SQLITE_UPDATE', 23), ('SQLITE_ALTER_TABLE', 26),
+    ('SQLITE_ATTACH', 24), ('SQLITE_DETACH', 25),
+    ('SQLITE_CREATE_VTABLE', 29), ('SQLITE_DROP_VTABLE', 30),
+))
+_SQLITE_DENY = 1  # authorizer result that aborts the statement ("not authorized")
+
+# Fallback word gate for Pythons without Connection.set_authorizer (< 3.12),
+# used when the statement passed the SELECT/WITH prefix check: refuses writes.
+_WRITE_WORDS = re.compile(
+    r'\b(?:INSERT|UPDATE|DELETE|REPLACE|DROP|CREATE|ALTER|ATTACH|DETACH)\b',
+    re.IGNORECASE)
 
 
 class SearchDatabase:
@@ -18,14 +54,67 @@ class SearchDatabase:
         self.db_path = db_path or ":memory:"
         self._local = threading.local()  # Thread-local storage for connections
         
+    def _connect(self) -> sqlite3.Connection:
+        """Create a thread-local connection with the pragmas every query expects.
+
+        foreign_keys=ON makes the tags FK (ON DELETE CASCADE) live: deleting a
+        file row takes its tags with it, and INSERT OR IGNORE into tags cannot
+        seed an orphan tag (the constraint error is ignored, not deferred).
+        It is a per-connection pragma, so the read-only side connections
+        (db_stats) keep their own defaults.
+        """
+        conn = sqlite3.connect(self.db_path)
+        conn.row_factory = sqlite3.Row
+        conn.execute('PRAGMA foreign_keys=ON')
+        return conn
+
     def _get_connection(self) -> sqlite3.Connection:
         """Get or create a thread-local database connection."""
         if not hasattr(self._local, 'connection') or self._local.connection is None:
-            self._local.connection = sqlite3.connect(self.db_path)
-            self._local.connection.row_factory = sqlite3.Row
+            self._local.connection = self._connect()
             self._initialize_schema()
         return self._local.connection
-    
+
+    def read_query(self, sql: str, params: Tuple = ()) -> List[Dict]:
+        """Public read-only helper: run a SELECT/WITH read on the thread-local
+        connection and return rows as plain dicts.
+
+        Prefer this over `_get_connection()` when a caller only needs to read:
+        the connection is shared with the indexing writers, so this keeps raw
+        connection handling in one place and refuses anything but reads. The
+        prefix check alone is not the decision-maker — SQLite lets `WITH`
+        stand in front of DELETE/UPDATE/INSERT (CTE-wrapped DML), which would
+        slip past a startswith guard and write durably. While the statement
+        runs, a connection authorizer denies write/DDL action codes, so such
+        statements raise instead of committing. It is installed per call and
+        cleared in `finally`: leaving it installed would break the next
+        indexing write on this shared thread-local connection.
+        """
+        stmt = sql.lstrip()
+        if not stmt.upper().startswith(("SELECT", "WITH")):
+            raise ValueError("read_query only accepts SELECT/WITH statements, "
+                             f"got: {stmt[:40]!r}")
+        conn = self._get_connection()
+        cursor = conn.cursor()
+        if not hasattr(conn, 'set_authorizer'):  # Python < 3.12 has no authorizer
+            if _WRITE_WORDS.search(' ' + stmt):
+                raise ValueError('read_query only accepts read-only statements, '
+                                 f'got: {stmt[:40]!r}')
+            cursor.execute(sql, params)
+            return [dict(row) for row in cursor.fetchall()]
+
+        def _authorizer(action, arg1, arg2, database, trigger):
+            if getattr(action, 'value', action) in _DENY_ACTIONS:
+                return _SQLITE_DENY
+            return 0  # read-side codes (READ/SELECT/PRAGMA/FUNCTION/...) pass
+
+        try:
+            conn.set_authorizer(_authorizer)
+            cursor.execute(sql, params)
+            return [dict(row) for row in cursor.fetchall()]
+        finally:
+            conn.set_authorizer(None)  # re-arm writers on the shared connection
+
     _fts_migration_lock = threading.Lock()
 
     def _migrate_fts_file_id(self, conn):
@@ -61,6 +150,53 @@ class SearchDatabase:
             except sqlite3.OperationalError:
                 # Another connection already rebuilt it; this one can carry on.
                 conn.rollback()
+
+    def _drop_reserved_tables(self, conn):
+        """Drop the reserved-but-unused tables that older schemas created.
+
+        index_state, index_versions and search_cache were reserved "for future
+        use" from Phase 1, but nothing ever wrote them: query results are
+        served live from FTS5, and per-file freshness rides on
+        files.modified_at_epoch. A JSON result cache keyed on query+time-range
+        would go stale on every re-scan unless it tracked re-derived
+        ingestion rules too, and index_state only re-expressed what the files
+        table already knows — so all three are retired instead of adopted.
+        Dropping a table takes its indexes (idx_state_hash, idx_cache_hash,
+        idx_cache_expires) with it. No-op on fresh databases, since the
+        schema below no longer creates them.
+        """
+        try:
+            names = [row[0] for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND "
+                "name IN ('index_state', 'index_versions', 'search_cache')"
+            ).fetchall()]
+            if not names:
+                return
+            for name in names:
+                conn.execute(f'DROP TABLE IF EXISTS "{name}"')
+            conn.commit()
+        except sqlite3.OperationalError:
+            # Another connection already dropped them; this one can carry on.
+            conn.rollback()
+
+    def _rename_history_category(self, conn):
+        """Rename search_history.category to query_type in older index files.
+
+        The column always stored query kinds ('fts', …) — SearchHistory.add
+        writes its query_type argument there — so the old name was a misnomer
+        that read as "file category". Rename in place (SQLite >= 3.25) rather
+        than reusing the slot for a second meaning; existing rows survive.
+        """
+        try:
+            cols = [row[1] for row in
+                    conn.execute('PRAGMA table_info(search_history)').fetchall()]
+            if 'category' in cols and 'query_type' not in cols:
+                conn.execute(
+                    'ALTER TABLE search_history RENAME COLUMN category TO query_type')
+                conn.commit()
+        except sqlite3.OperationalError:
+            # Another connection already renamed it; this one can carry on.
+            conn.rollback()
 
     def _initialize_schema(self):
         """Create database schema if it doesn't exist."""
@@ -130,7 +266,7 @@ class SearchDatabase:
                 query TEXT NOT NULL,
                 timestamp TEXT NOT NULL,
                 result_count INTEGER DEFAULT 0,
-                category TEXT,
+                query_type TEXT,
                 query_hash TEXT UNIQUE
             )
         ''')
@@ -139,52 +275,13 @@ class SearchDatabase:
             ON search_history(timestamp DESC)
         ''')
         
-        # Reserved (nothing in the shipped UI writes to these three tables;
-        # they stay defined so older index files keep loading and clear_all
-        # has something to empty). See enhanced_features.py.
-        cursor.execute('''
-            CREATE TABLE IF NOT EXISTS index_state (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                file_path TEXT UNIQUE NOT NULL,
-                file_hash TEXT NOT NULL,
-                last_indexed TEXT NOT NULL,
-                indexed_version INTEGER DEFAULT 1
-            )
-        ''')
-        cursor.execute('''
-            CREATE INDEX IF NOT EXISTS idx_state_hash ON index_state(file_hash)
-        ''')
-        
-
-        cursor.execute('''
-            CREATE TABLE IF NOT EXISTS index_versions (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                version INTEGER NOT NULL,
-                created_at TEXT NOT NULL,
-                file_count INTEGER NOT NULL
-            )
-        ''')
-        
-
-        cursor.execute('''
-            CREATE TABLE IF NOT EXISTS search_cache (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                query_hash TEXT NOT NULL,
-                query_type TEXT NOT NULL,
-                results_json TEXT NOT NULL,
-                total_count INTEGER NOT NULL,
-                cached_at TEXT NOT NULL,
-                expires_at TEXT NOT NULL
-            )
-        ''')
-        cursor.execute('''
-            CREATE INDEX IF NOT EXISTS idx_cache_hash 
-            ON search_cache(query_hash)
-        ''')
-        cursor.execute('''
-            CREATE INDEX IF NOT EXISTS idx_cache_expires 
-            ON search_cache(expires_at)
-        ''')
+        # index_state, index_versions and search_cache used to be created here
+        # as "reserved for future use" tables that nothing ever wrote (see
+        # _drop_reserved_tables). They are no longer created on fresh
+        # databases, and older index files get them dropped on open.
+        # _rename_history_category fixes the same file's search_history.
+        self._drop_reserved_tables(conn)
+        self._rename_history_category(conn)
         
         # Search suggestions table for Phase 5
         cursor.execute('''
@@ -237,10 +334,7 @@ class SearchDatabase:
     
     def _ensure_connection(self):
         """Ensure we have a valid connection (for multi-threading scenarios)."""
-        if not hasattr(self._local, 'connection') or self._local.connection is None:
-            self._local.connection = sqlite3.connect(self.db_path)
-            self._local.connection.row_factory = sqlite3.Row
-            self._initialize_schema()
+        self._get_connection()  # same creation path (row_factory, pragmas, schema)
     
     def insert_file(self, file_data: Dict) -> int:
         """
@@ -380,8 +474,10 @@ class SearchDatabase:
         
         file_id = row['id']
         
-        # Delete FTS5 content first
+        # Delete FTS5 content and tags first (cascade via FK plus a belt for
+        # connections that predate the foreign_keys pragma).
         cursor.execute('DELETE FROM content WHERE file_id = ?', (file_id,))
+        cursor.execute('DELETE FROM tags WHERE file_id = ?', (file_id,))
         
         # Delete file record
         cursor.execute('DELETE FROM files WHERE id = ?', (file_id,))
@@ -415,74 +511,6 @@ class SearchDatabase:
             SELECT COUNT(*) as count FROM content WHERE content MATCH ?
         ''', (query,))
         total = cursor.fetchone()['count']
-        
-        return results, total
-    
-    def search_files_by_metadata(self, 
-                                  name: str = None,
-                                  extension: str = None,
-                                  file_category: str = None,
-                                  min_size: int = None,
-                                  max_size: int = None,
-                                  min_modified: float = None,
-                                  max_modified: float = None,
-                                  limit: int = 100,
-                                  offset: int = 0) -> Tuple[List[Dict], int]:
-        """
-        Search files by metadata (without full-text search).
-        Returns (results, total_count).
-        """
-        self._ensure_connection()
-        conn = self._get_connection()
-        cursor = conn.cursor()
-        
-        conditions = []
-        params = []
-        
-        if name:
-            conditions.append('name LIKE ?')
-            params.append(f'%{name}%')
-        
-        if extension:
-            conditions.append('extension = ?')
-            params.append(extension)
-        
-        if file_category:
-            conditions.append('file_category = ?')
-            params.append(file_category)
-        
-        if min_size is not None:
-            conditions.append('size_bytes >= ?')
-            params.append(min_size)
-        
-        if max_size is not None:
-            conditions.append('size_bytes <= ?')
-            params.append(max_size)
-        
-        if min_modified is not None:
-            conditions.append('modified_at_epoch >= ?')
-            params.append(min_modified)
-        
-        if max_modified is not None:
-            conditions.append('modified_at_epoch <= ?')
-            params.append(max_modified)
-        
-        where_clause = ''
-        if conditions:
-            where_clause = 'WHERE ' + ' AND '.join(conditions)
-        
-        # Get total count
-        cursor.execute(f'SELECT COUNT(*) as count FROM files {where_clause}', params)
-        total = cursor.fetchone()['count']
-        
-        # Get results
-        cursor.execute(f'''
-            SELECT * FROM files {where_clause}
-            ORDER BY modified_at_epoch DESC
-            LIMIT ? OFFSET ?
-        ''', params + [limit, offset])
-        
-        results = [dict(row) for row in cursor.fetchall()]
         
         return results, total
     
@@ -535,13 +563,16 @@ class SearchDatabase:
         return cursor.fetchone()['count']
 
     def delete_file(self, file_id: int) -> bool:
-        """Delete a file record and its FTS5 content."""
+        """Delete a file record and its FTS5 content (and its tags)."""
         self._ensure_connection()
         conn = self._get_connection()
         cursor = conn.cursor()
         
-        # Delete FTS5 content first (cascading)
+        # Delete FTS5 content and tags first (FK cascade is enforced via the
+        # foreign_keys pragma, but these explicit deletes keep the purge
+        # honest on any connection that never set the pragma).
         cursor.execute('DELETE FROM content WHERE file_id = ?', (file_id,))
+        cursor.execute('DELETE FROM tags WHERE file_id = ?', (file_id,))
         
         # Delete file record
         cursor.execute('DELETE FROM files WHERE id = ?', (file_id,))
@@ -559,13 +590,107 @@ class SearchDatabase:
         cursor.execute('DELETE FROM tags')
         cursor.execute('DELETE FROM files')
         cursor.execute('DELETE FROM search_history')
-        cursor.execute('DELETE FROM index_state')
-        cursor.execute('DELETE FROM index_versions')
-        cursor.execute('DELETE FROM search_cache')
         cursor.execute('DELETE FROM search_suggestions')
         
         conn.commit()
     
+    # --- Tags ---
+    #
+    # Tag writes are deliberately single-statement transactions (one INSERT or
+    # DELETE, then commit) so the UI never holds the write lock across a read:
+    # one file at a time keeps the file watcher's writer ahead in the queue
+    # instead of starving it behind a batching transaction. With
+    # foreign_keys=ON an insert against a missing file id is an error, not a
+    # quiet write — add_tag probes first and returns False instead.
+
+    @staticmethod
+    def _norm_tag(tag: str) -> str:
+        """Tags are stored trimmed and case-folded, so chip add/remove and
+        search agree on one spelling."""
+        return (tag or '').strip().lower()
+
+    def _resolve_file_id(self, path_or_id) -> Optional[int]:
+        """Accept a file id, or a full path that gets looked up."""
+        if isinstance(path_or_id, str):
+            row = self._get_connection().execute(
+                'SELECT id FROM files WHERE full_path = ?', (path_or_id,)).fetchone()
+            return row['id'] if row else None
+        return path_or_id
+
+    def add_tag(self, file_id, tag: str) -> bool:
+        """Attach a tag to a file (id or full path). True if the tag was new.
+
+        Unknown files and re-adds both report False: the existence probe
+        turns "no such file" into a plain miss (foreign_keys would raise on
+        that insert, and ON CONFLICT clauses do not paper over FK errors),
+        while UNIQUE(file_id, tag) makes the re-add a no-op.
+        """
+        file_id = self._resolve_file_id(file_id)
+        tag = self._norm_tag(tag)
+        if file_id is None or not tag:
+            return False
+        conn = self._get_connection()
+        cursor = conn.cursor()
+        if not cursor.execute('SELECT 1 FROM files WHERE id = ?', (file_id,)).fetchone():
+            return False
+        cursor.execute(
+            'INSERT OR IGNORE INTO tags (file_id, tag) VALUES (?, ?)',
+            (file_id, tag))
+        conn.commit()
+        return cursor.rowcount > 0
+
+    def remove_tag(self, file_id, tag: str) -> bool:
+        """Detach a tag from a file (id or full path). True if it was set."""
+        file_id = self._resolve_file_id(file_id)
+        tag = self._norm_tag(tag)
+        if file_id is None or not tag:
+            return False
+        conn = self._get_connection()
+        cursor = conn.cursor()
+        cursor.execute('DELETE FROM tags WHERE file_id = ? AND tag = ?',
+                       (file_id, tag))
+        conn.commit()
+        return cursor.rowcount > 0
+
+    def tags_for(self, path_or_id) -> List[str]:
+        """Tags of one file, alphabetical. Accepts a file id or a full path."""
+        self._ensure_connection()
+        file_id = self._resolve_file_id(path_or_id)
+        if file_id is None:
+            return []
+        conn = self._get_connection()
+        cursor = conn.cursor()
+        cursor.execute('SELECT tag FROM tags WHERE file_id = ? ORDER BY tag',
+                       (file_id,))
+        return [row['tag'] for row in cursor.fetchall()]
+
+    def search_by_tag(self, tag: str, limit: int = 100,
+                      offset: int = 0) -> Tuple[List[Dict], int]:
+        """Files carrying a tag (any file tagged exactly `tag`).
+
+        Returns (results, total_count) like the other search helpers; the
+        join drives off the LOWER(tag) expression the tag filter in the VPL
+        engine uses, so both entry points see the same rows.
+        """
+        self._ensure_connection()
+        tag = self._norm_tag(tag)
+        if not tag:
+            return [], 0
+        conn = self._get_connection()
+        cursor = conn.cursor()
+        cursor.execute('''
+            SELECT f.* FROM files f
+            JOIN tags t ON f.id = t.file_id
+            WHERE LOWER(t.tag) = ?
+            ORDER BY f.modified_at_epoch DESC
+            LIMIT ? OFFSET ?
+        ''', (tag, limit, offset))
+        results = [dict(row) for row in cursor.fetchall()]
+        cursor.execute(
+            'SELECT COUNT(*) as count FROM tags WHERE LOWER(tag) = ?', (tag,))
+        total = cursor.fetchone()['count']
+        return results, total
+
     # --- Watch alerts ---
 
     def add_alert(self, event_type: str, path: str, name: str, watch_path: str = None) -> int:

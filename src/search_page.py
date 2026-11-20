@@ -7,6 +7,7 @@ through the VPL engine so results, drill-downs and the timeline share one
 code path.
 """
 
+import logging
 import re
 import time as _time
 from datetime import datetime
@@ -18,18 +19,22 @@ import streamlit as st
 
 from file_actions import open_path, reveal_path
 from saved_searches import (TIME_RANGES, SavedSearchStore, SchedulerThread,
-                            time_range_bounds)
-from vpl_parser import (ExtractAddStage, FieldSummaryStage, IndexAddStage,
-                        IndexesStage, IndexRmStage, SearchStage, SourcetypeAddStage,
-                        SourcetypesStage, StatsStage, VplError, WhereStage,
+                            load_scheduler_interval, time_range_bounds)
+from ux_enhancements import SearchSuggestions
+from vpl_parser import (BucketStage, DedupeStage, ExtractAddStage, ExtractRmStage,
+                        FieldSummaryStage, IndexAddStage, IndexesStage, IndexRmStage,
+                        SearchStage, SourcetypeAddStage, SourcetypeRmStage,
+                        SourcetypesStage, StatsStage, TimechartStage, VplError,
+                        WhereStage,
                         add_time_range, parse_vpl, run_vpl, vpl_count,
                         vpl_field_counts, vpl_timeline)
 
-VPL_STARTS = ('search ', 'where ', 'stats ', 'sort ', 'head ', 'fields ',
+VPL_STARTS = ('search ', 'where ', 'stats ', 'sort ', 'head ', 'tail ', 'top ',
+              'fields ', 'bucket ', 'timechart',
               'sourcetypes', 'sourcetype ', 'fieldsummary', 'index ', 'indexes',
-              'extract ')
+              'extract ', 'dedupe', 'duplicates')
 
-SELECTED_FIELDS = ['ext', 'category', 'type', 'index', 'sourcetype']  # sidebar, with value counts
+SELECTED_FIELDS = ['ext', 'category', 'type', 'index', 'sourcetype', 'tags']  # sidebar, with value counts
 INTERESTING_FIELDS = ['name', 'path', 'size', 'modified', 'created', 'md5', 'sha256',
                       'index', 'sourcetype']
 
@@ -52,12 +57,34 @@ def _to_pipeline(q: str) -> str:
 
 
 def _highlight_terms(q: str):
-    """Words worth bolding in previews (skip commands and stopwords)."""
+    """Words worth bolding in previews (skip commands and stopwords).
+
+    Only the search stage is tokenized: the text before the first unquoted
+    pipe. Where-clause field names (`ext`, `log`, `size`) are not content
+    hits. If they lead this list, the events snippet centres on whichever
+    of them appears first in the file and never reaches the search term.
+    """
+    stage, quote = [], None
+    for ch in q:
+        if quote:
+            stage.append(ch)
+            if ch == quote:
+                quote = None
+        elif ch in '"\'':
+            quote = ch
+            stage.append(ch)
+        elif ch == '|':
+            break
+        else:
+            stage.append(ch)
+    q = ''.join(stage)
     skip = set(VPL_STARTS) | {'and', 'or', 'not', 'by', 'as', 'count', 'sum',
-                              'avg', 'min', 'max', 'contains', 'head', 'fields',
+                              'avg', 'min', 'max', 'contains', 'head', 'tail', 'top',
+                              'bucket', 'timechart', 'fields',
                               'stats', 'sort', 'where', 'search', 'list',
                               'sourcetypes', 'sourcetype', 'fieldsummary', 'index',
-                              'indexes', 'add', 'rm', 'remove', 'delete', 'extract'}
+                              'indexes', 'add', 'rm', 'remove', 'delete', 'extract',
+                              'tag', 'tags'}
     return [w for w in re.findall(r"[A-Za-z0-9']{3,}", q) if w.lower() not in skip]
 
 
@@ -71,7 +98,9 @@ def _fmt_epoch(e):
 def _ensure_scheduler(store: SavedSearchStore):
     th = st.session_state.get('sched_thread')
     if th is None or not th.is_alive():
-        th = SchedulerThread(store)
+        # Cadence is configurable via [scheduler].interval_seconds in
+        # .streamlit/app.toml (restart the app to pick up a change).
+        th = SchedulerThread(store, interval=load_scheduler_interval())
         th.start()
         st.session_state['sched_thread'] = th
     if getattr(th, 'last_error', None):
@@ -177,11 +206,59 @@ div[data-testid="stColumn"]:has(.vfc-gutter) textarea {
 """
 
 
+logger = logging.getLogger(__name__)
+
+
+def _search_terms(query: str) -> list:
+    """Typed (pre-fuzzy) search-stage terms of a pipeline query.
+
+    Only the search stage yields terms: a pipeline whose first stage starts
+    with a different VPL command filters on report keys, fields and
+    operators — not on search terms. Command/stop words are skipped exactly
+    as in ``_highlight_terms``, and only the first stage is inspected, so
+    where-clause field names never reach the popular-terms table.
+
+    Args:
+        query: raw query as typed (before ``_to_pipeline`` / fuzzy expansion)
+
+    Returns:
+        typed terms in order, before any wildcard expansion
+    """
+    head = query.strip().split('|', 1)[0].strip()
+    if head.lower().startswith(VPL_STARTS):
+        if not head.lower().startswith('search '):
+            return []
+        head = head[len('search '):]
+    return _highlight_terms(head)
+
+
+def _count_search_terms(db, query: str) -> None:
+    """Upsert the query's typed (pre-fuzzy) terms into the counted
+    popular-terms table so real Search-tab queries teach the prefix
+    suggestions. VPL pipelines bypass ``SearchEngine.search()`` (a test-only
+    helper), so this is the product's only path to ``add_popular_term``.
+
+    Best-effort: tracking must never fail the search itself; failures are
+    logged instead of swallowed so defects stay visible.
+    """
+    try:
+        terms = _search_terms(query)
+        if not terms:
+            return
+        sugg_mgr = SearchSuggestions(db)
+        for term in dict.fromkeys(terms):  # one count bump per term per query
+            sugg_mgr.add_popular_term(term)
+    except Exception:
+        logger.warning('popular-term tracking failed for %r', query,
+                       exc_info=True)
+
+
 def _execute(db, query: str, time_label: str, lo, hi) -> dict:
     stages = parse_vpl(_to_pipeline(query), db)
     stages = add_time_range(stages, lo, hi)
     t0 = _time.time()
     res = run_vpl(db, stages)
+    _count_search_terms(db, query)
     return {'df': res.df, 'total': res.total, 'exec': _time.time() - t0,
             'query': query, 'time_label': time_label, 'stages': stages,
             'terms': _highlight_terms(query)}
@@ -232,13 +309,86 @@ def _field_sidebar(db, out: dict):
 
 # --- events ------------------------------------------------------------------
 
+PREVIEW_RADIUS = 50   # half-width of the events-tab preview window (F12)
+
+
+def _match_snippet(text, terms, radius=PREVIEW_RADIUS):
+    """Return a one-line preview of `text` centred on the first hit of any
+    term in `terms` ('' when there is nothing to centre on).
+
+    Ported and unified in F12 from two retired copies of this logic: the
+    ±50-char window + bolding of `SearchEngine.highlight_terms` (deleted in
+    F2 when the keyword engine was retired — it emitted `<mark>` tags, which
+    `st.caption` escapes anyway) and the events tab's inline `str(prev)[:600]`
+    + per-term `re.sub` dump. Bolding now runs as ONE combined-pattern sub,
+    so a term occurring inside another term's bold tags can no longer get
+    double-bolded (`and` + `band`), and markdown `**…**` actually renders.
+    A query whose terms appear nowhere in the file gets no preview — a head
+    dump told you nothing about where the file matched.
+    """
+    if not text or not terms:
+        return ''
+    rx = re.compile('|'.join(re.escape(t) for t in terms), re.IGNORECASE)
+    m = rx.search(text)
+    if not m:
+        return ''
+    start = max(0, m.start() - radius)
+    end = min(len(text), m.end() + radius)
+    snippet = text[start:end]
+    if start > 0:
+        snippet = '…' + snippet
+    if end < len(text):
+        snippet = snippet + '…'
+    return rx.sub(lambda m: f'**{m.group(0)}**', snippet)
+
+
+def _page_previews(db, page_df, terms):
+    """Match-centred, term-bolded snippet for every row of a result page.
+
+    Fed from `content.full_content` (the stored `content_preview` column held
+    only the file's first 500 chars, so a match further down was invisible).
+    `file_id` is UNINDEXED in the FTS5 `content` table, so the whole page is
+    fetched with ONE `IN (…)` lookup per render rather than one scan per row.
+    Returns ''-rows when content is unreachable: a `| fields …` projection
+    that dropped `id`, a db stand-in without a sqlite handle, or a failed
+    lookup — the page renders without previews instead of crashing.
+    """
+    if not len(page_df) or 'id' not in page_df.columns:
+        return [''] * len(page_df)
+    conn = getattr(db, '_get_connection', lambda: None)()
+    if conn is None:
+        return [''] * len(page_df)
+    ids = [int(i) for i in page_df['id'] if pd.notna(i)]
+    try:
+        marks = ', '.join('?' * len(ids))
+        rows = conn.execute('SELECT file_id, full_content FROM content '
+                            f'WHERE file_id IN ({marks})', ids).fetchall()
+        by_id = {r[0]: (r[1] or '') for r in rows}
+    except Exception:
+        by_id = {}
+    return [_match_snippet(by_id.get(int(i), ''), terms) if pd.notna(i) else ''
+            for i in page_df['id']]
+
+
+def _export_payloads(df):
+    """(csv, json) bytes for the same result rows.
+
+    `orient='records'` makes the JSON file the same row set as the CSV (one
+    object per row, NaN -> null), so the export pair beside every result
+    table always downloads the same rows (asserted in test_regressions).
+    """
+    return (df.to_csv(index=False).encode('utf-8'),
+            df.to_json(orient='records', indent=2).encode('utf-8'))
+
+
 def _is_report(out: dict) -> bool:
     """True when the pipeline ends in a report/config command (stats,
-    sourcetypes, fieldsummary, index list, index add/rm, sourcetype add,
-    extract add) — those return summary rows, not files."""
+    sourcetypes, fieldsummary, dedupe, bucket, timechart, index list, index add/rm,
+    sourcetype add/rm, extract add/rm) — those return summary rows, not files."""
     return any(isinstance(s, (StatsStage, SourcetypesStage, FieldSummaryStage,
-                              IndexesStage, IndexAddStage, IndexRmStage,
-                              SourcetypeAddStage, ExtractAddStage))
+                              DedupeStage, IndexesStage, BucketStage, TimechartStage,
+                              IndexAddStage, IndexRmStage, SourcetypeAddStage,
+                              SourcetypeRmStage, ExtractAddStage, ExtractRmStage))
                for s in out['stages'])
 
 
@@ -249,11 +399,17 @@ def _events_tab(db, out: dict):
         st.write("No matches.")
         return
 
+    csv_b, json_b = _export_payloads(df)
+
     if _is_report(out):
         st.dataframe(df, width='stretch', hide_index=True)
-        st.download_button("⬇️ CSV", df.to_csv(index=False).encode('utf-8'),
-                           "vpl_report.csv", "text/csv", key="ev_csv",
-                           width='stretch')
+        r1, r2 = st.columns(2)
+        with r1:
+            st.download_button("⬇️ CSV", csv_b, "vpl_report.csv", "text/csv",
+                               key="ev_csv", width='stretch')
+        with r2:
+            st.download_button("⬇️ JSON", json_b, "vpl_report.json",
+                               "application/json", key="ev_json", width='stretch')
         return
 
     c1, c2, c3 = st.columns([1, 1, 3])
@@ -263,13 +419,22 @@ def _events_tab(db, out: dict):
         pages = max(1, -(-total // per_page))
         page = st.number_input("Page", 1, pages, 1, key="ev_page")
     with c3:
-        st.write("")
-        st.write("")
-        st.download_button("⬇️ CSV", df.to_csv(index=False).encode('utf-8'),
-                           "search_results.csv", "text/csv", key="ev_csv",
-                           width='stretch')
+        # Alignment spacers keep the exports on the pager row's baseline;
+        # one column per format (F12 added the JSON twin next to the CSV).
+        e1, e2 = st.columns(2)
+        with e1:
+            st.write("")
+            st.write("")
+            st.download_button("⬇️ CSV", csv_b, "search_results.csv", "text/csv",
+                               key="ev_csv_results", width='stretch')
+        with e2:
+            st.write("")
+            st.write("")
+            st.download_button("⬇️ JSON", json_b, "search_results.json",
+                               "application/json", key="ev_json", width='stretch')
 
     page_df = df.iloc[(page - 1) * per_page: page * per_page]
+    previews = _page_previews(db, page_df, out['terms'])
     st.caption(f"{(page - 1) * per_page + 1}-{(page - 1) * per_page + len(page_df)} "
                f"of {total}")
 
@@ -288,12 +453,45 @@ def _events_tab(db, out: dict):
                             f"&nbsp;·&nbsp; {r.get('file_category', '')}")
                 st.caption(path or r['name'])
             with st.expander("▸"):
+                file_id = r.get('id')
+                file_tags = db.tags_for(int(file_id)) if file_id is not None else []
                 fields = {k: r.get(k) for k in
                           ('name', 'full_path', 'size_bytes', 'size_human', 'extension',
                            'file_type', 'file_category', 'created_at', 'modified_at',
                            'content_available', 'md5', 'sha256')
                           if k in df.columns}
+                if file_id is not None:
+                    fields['tags'] = ', '.join(file_tags)
                 st.json(fields)
+                if file_id is not None:
+                    # Tag chips: click a chip to detach, type in the box to
+                    # attach (comma separated). Every chip click is one
+                    # small committed write in db.py, so tag edits never
+                    # sit on the write lock long enough to starve a scan.
+                    if file_tags:
+                        chip_cols = st.columns(min(4, len(file_tags)))
+                        for ci, tg in enumerate(file_tags):
+                            with chip_cols[ci % len(chip_cols)]:
+                                if st.button(f"🏷️ {tg} ✕", key=f"tagrm_{rid}_{tg}",
+                                             width='stretch',
+                                             help=f"Remove tag “{tg}”"):
+                                    db.remove_tag(int(file_id), tg)
+                                    st.rerun()
+                    add1, add2 = st.columns([3, 1])
+                    with add1:
+                        new_tags = st.text_input(
+                            "Add tags", key=f"tagadd_{rid}",
+                            placeholder="Add tags (comma separated)…",
+                            label_visibility="collapsed")
+                    with add2:
+                        st.write("")
+                        st.write("")
+                        if st.button("🏷️ +", key=f"tagadd_btn_{rid}",
+                                     width='stretch', help="Attach the typed tags"):
+                            for tg in [t.strip() for t in (new_tags or '').split(',')
+                                       if t.strip()]:
+                                db.add_tag(int(file_id), tg)
+                            st.rerun()
                 b1, b2, b3 = st.columns(3)
                 with b1:
                     if st.button("📂 Open", key=f"ev_open_{rid}", disabled=not path):
@@ -313,12 +511,12 @@ def _events_tab(db, out: dict):
                         st.session_state['search_out']['df'] = \
                             out['df'][out['df']['full_path'] != path]
                         st.rerun()
-                prev = r.get('content_preview')
-                if prev:
-                    text = str(prev)[:600]
-                    for term in out['terms']:
-                        text = re.sub(f"({re.escape(term)})", r"**\1**", text, flags=re.I)
-                    st.caption(text)
+                # F12: preview centred on the first term hit in the file's
+                # FULL stored content (`_page_previews` -> `_match_snippet`),
+                # with every occurrence in the window bolded. '' when there is
+                # no content row or the terms occur nowhere in it.
+                if previews[i]:
+                    st.caption(previews[i])
 
 
 # --- statistics & visualization ----------------------------------------------
@@ -529,7 +727,8 @@ def render_search_tab(db, search_engine, store: SavedSearchStore):
     if out is None:
         st.info("Type a query above — plain keywords or a VPL pipeline. "
                 "Example: `error | where ext==log and size>1mb | sort -size`. "
-                "Index reports: `index list`, `sourcetypes`, `fieldsummary`.")
+                "Index reports: `index list`, `sourcetypes`, `fieldsummary`, "
+                "`dedupe` (duplicate groups; `dedupe fast` keys on first-1MB hash + size).")
         st.caption(f"Indexed files: {db.get_file_count():,} · with searchable "
                    f"content: {db.get_content_count():,}")
         return
@@ -580,7 +779,7 @@ def render_search_tab(db, search_engine, store: SavedSearchStore):
                 recent = search_engine.get_search_history().get_recent(10)
                 for item in recent:
                     st.button(f"{item.get('query', '')} "
-                              f"({item.get('results_count', '?')})",
+                              f"({item.get('result_count', '?')})",
                               key=f"hist_{item.get('id', item.get('query'))}",
                               on_click=_load_saved, args=(item['query'], 'Any time'))
             except Exception as e:

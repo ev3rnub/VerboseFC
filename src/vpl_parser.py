@@ -3,25 +3,47 @@
 Grammar (stages joined by '|'):
 
     search <terms>            full-text terms (FTS5: "phrase", prefix*, AND/OR/NOT)
+                              inline `tag:"x"` pairs filter by tag instead of
+                              text: `search tag:"urgent"` (or bare `tag:urgent`)
     where <expr>              field filters joined by and/or, parentheses ok
                               fields: ext name path size modified created md5 sha256
+                                      tag / tags (per-file tags; `tag==x` matches
+                                      files carrying tag x; `tag!=x` excludes them)
                               ops: == != > >= < <= contains
                               values: pdf  "quarterly report"  1mb 500kb 2gb
                                       7d 24h (relative to now)  2025-01-15
     sort -size | sort size desc [,...]
-    head N
+    head N                      first N rows (after the ordering)
+    tail N                      last N rows (after the ordering)
+    top N [field]               alias for `sort -<field> | head N` (default field: size)
     fields name, size_human, modified_at
     stats count | sum(size) | avg(size) | min(size) | max(size) [as alias] by ext
+                              `by tags` groups per tag (a file with two tags
+                              counts in both groups)
+    bucket <span>               per-bucket counts at a fixed width, e.g. bucket 1h
+    timechart count [by ext]    count per time bucket (auto width), optional series split
+
+    A pipeline may mix report stages only with a single head/tail slice; two report
+    stages, two window stages (head/tail/top) or sort mixed with a report stage are
+    rejected (the loser stage would otherwise be silently ignored).
 
     Introspection (report commands — summarize the index itself):
     index list                  the index db + top-level roots, with file counts
     sourcetypes [N]             distinct file types/extensions with counts (top N)
     fieldsummary [N]            available fields: distinct values + coverage %
+    dedupe [fast] [N]           duplicate groups in the matched set: hash,
+                                count, size, paths ('duplicates' is an alias;
+                                'fast' groups on first-1MB-hash + size)
+
+    Config (mutate ingestion rules, then re-derive every row):
+    sourcetype rm <name>        remove a sourcetype rule (also: remove/delete)
+    extract rm <name>           remove a field-extraction rule (also: remove/delete)
 
 Example:
     search "quarterly report" not draft
     | where ext==pdf and size>1mb and modified>7d
     | sort -size | head 20 | fields name, size_human
+    search error | dedupe            duplicate groups among matched files
 """
 
 import json
@@ -32,6 +54,7 @@ from typing import Dict, List, Optional, Tuple
 
 import pandas as pd
 
+from duplicates import find_duplicate_groups
 from ingestion import DEFAULT_INDEX, IngestionStore
 
 
@@ -92,6 +115,13 @@ COLS = {
     'sha256': ('sha256', 'text'),
     'category': ('file_category', 'text'),
     'type': ('file_type', 'text'),
+    # 'tag' (the query name; 'tags' is its alias) is not a files column: the
+    # executor translates tag comparisons into an EXISTS against the tags
+    # table, and `stats … by tags` / the sidebar facet switch to an explicit
+    # JOIN (alias `tg`). The 'tag' value type is what routes those paths and
+    # keeps sort/stats-aggregate from treating it as a plain text column.
+    'tag': ('tg.tag', 'tag'),
+    'tags': ('tg.tag', 'tag'),
     # aliases
     'date': ('modified_at_epoch', 'epoch'),
     'time': ('modified_at_epoch', 'epoch'),
@@ -134,6 +164,22 @@ class StatsStage:
     def __init__(self, select: str, group: Optional[str]):
         self.select, self.group = select, group
 
+class TailStage:
+    """Window stage: keep the LAST n rows of the ordered result (mirror of head)."""
+    def __init__(self, n: int):
+        self.n = n
+
+class BucketStage:
+    """Report stage: per-bucket counts at one fixed span width (group stays None)."""
+    def __init__(self, span: str, width: int, limit: int = 500):
+        self.span, self.width, self.group, self.limit = span, width, None, limit
+
+class TimechartStage:
+    """Report stage: count per time bucket. width None = auto (ladder pick, same
+    rule as vpl_timeline); group None or (field name, SQL expr) for a series split."""
+    def __init__(self, width, group, limit: int = 500):
+        self.width, self.group, self.limit = width, group, limit
+
 class SourcetypesStage:
     def __init__(self, limit: int):
         self.limit = limit
@@ -141,6 +187,12 @@ class SourcetypesStage:
 class FieldSummaryStage:
     def __init__(self, limit: int):
         self.limit = limit
+
+class DedupeStage:
+    """`dedupe` — group the matched set by content hash (see duplicates.py)."""
+
+    def __init__(self, fast: bool = False, limit: Optional[int] = None):
+        self.fast, self.limit = fast, limit
 
 class IndexesStage:
     pass
@@ -162,14 +214,37 @@ class ExtractAddStage:
     def __init__(self, name: str, regex: str, sourcetype: str):
         self.name, self.regex, self.sourcetype = name, regex, sourcetype
 
+class SourcetypeRmStage:
+    def __init__(self, name: str):
+        self.name = name
+
+class ExtractRmStage:
+    def __init__(self, name: str):
+        self.name = name
+
 
 # --- helpers ----------------------------------------------------------------
 
 def _split_pipes(query: str) -> List[str]:
-    """Split on '|' outside quotes."""
+    """Split on '|' outside quotes.
+
+    A quote (`"` or `'`) opens a run closed only by the next *unescaped*
+    matching quote; inside a run '|' is literal. A backslash before a quote
+    (`\\"` or `\\'`) marks that quote as literal text — it neither opens
+    nor closes a run. If the scan ends inside an unterminated run, raise
+    VplError naming the unclosed quote instead of silently swallowing the
+    rest of the pipeline.
+    """
     parts, cur, quote = [], [], None
-    for ch in query:
-        if quote:
+    i, n = 0, len(query)
+    while i < n:
+        ch = query[i]
+        # escaped quote: literal character, never a quote boundary
+        esc = ch == '\\' and i + 1 < n and query[i + 1] in '"\''
+        if esc:
+            cur.append(ch)
+            cur.append(query[i + 1])
+        elif quote:
             cur.append(ch)
             if ch == quote:
                 quote = None
@@ -181,8 +256,52 @@ def _split_pipes(query: str) -> List[str]:
             cur = []
         else:
             cur.append(ch)
+        i += 2 if esc else 1
+    if quote:
+        raise VplError(f"unclosed {quote} quote - add a closing {quote} "
+                       "or escape inner quotes with a backslash")
     parts.append(''.join(cur))
     return [p.strip() for p in parts if p.strip()]
+
+
+# `tag:"x"` / `tag:x` pairs. The `tag:` key must start a word (nothing word-
+# like or a colon directly before it), so `strategy:x` stays FTS text.
+_TAG_PAIR_RE = re.compile(
+    r"""(?<![\w:])tag:\s*(?:"([^"]*)"|'([^']*)'|([^\s]+))""", re.I)
+
+
+def _extract_tag_filters(terms: str) -> Tuple[str, List[str]]:
+    """Pull `tag:"value"` (or bare `tag:value`) pairs out of search terms.
+
+    Quote-aware like _split_pipes: a quoted run is copied verbatim, so a
+    phrase like "quarterly report" is never mangled and a literal
+    `tag:urgent` typed inside quotes stays FTS text. Returns (rest, tags)
+    where tags keeps input order and `rest` is what the FTS MATCH sees.
+    """
+    out, tags, i, n = [], [], 0, len(terms)
+    while i < n:
+        ch = terms[i]
+        if ch in '"\'':
+            j = terms.find(ch, i + 1)
+            j = n if j == -1 else j + 1
+            out.append(terms[i:j])
+            i = j
+            continue
+        m = _TAG_PAIR_RE.match(terms, i)
+        if m:
+            val = (m.group(1) if m.group(1) is not None
+                   else m.group(2) if m.group(2) is not None
+                   else m.group(3) or '').strip().strip('"\'')
+            if val:
+                tags.append(val)
+            out.append(' ')
+            # Match.end() is an index into `terms`, not a length from `i`.
+            # `i += m.end()` skips the terms after a tag: that did not start at 0.
+            i = m.end()
+            continue
+        out.append(ch)
+        i += 1
+    return ' '.join(''.join(out).split()), tags
 
 
 def _normalize_fts(terms: str) -> str:
@@ -297,6 +416,24 @@ class _WhereParser:
                            f"(fields: {', '.join(sorted(self.cols))})")
         col, vtype = self.cols[field]
         op = self.next()
+        if vtype == 'tag':
+            # Tag comparisons never touch a column: == / contains become an
+            # EXISTS over the tags table (a file with tag x carries tag x),
+            # != becomes its negation. Alias `tgf` avoids capture by the
+            # outer join alias `tg` when the pipeline also groups by tags.
+            if op.lower() == 'contains':
+                val = _convert_value(self.next(), 'text')
+                return ("EXISTS (SELECT 1 FROM tags tgf WHERE tgf.file_id = f.id "
+                        "AND lower(tgf.tag) LIKE ?)", (f"%{str(val).lower()}%",))
+            if op not in _OPS or _OPS[op] not in ('=', '<>'):
+                raise VplError(f"where: 'tag' compares with ==, != or contains "
+                               f"(got '{op}')")
+            val = _convert_value(self.next(), 'text')
+            if _OPS[op] == '=':
+                return ("EXISTS (SELECT 1 FROM tags tgf WHERE tgf.file_id = f.id "
+                        "AND lower(tgf.tag) = ?)", (str(val).lower(),))
+            return ("NOT EXISTS (SELECT 1 FROM tags tgf WHERE tgf.file_id = f.id "
+                    "AND lower(tgf.tag) = ?)", (str(val).lower(),))
         if op.lower() == 'contains':
             val = _convert_value(self.next(), 'text')
             return f"lower({col}) LIKE ?", (f"%{str(val).lower()}%",)
@@ -340,6 +477,8 @@ def _parse_sort(body: str, cols: Dict[str, Tuple[str, str]] = None) -> SortStage
             field, direction = field[1:], 'desc'
         if field not in cols:
             raise VplError(f"sort: unknown field '{field}' (fields: {', '.join(sorted(cols))})")
+        if cols[field][1] == 'tag':
+            raise VplError(f"sort: '{field}' is a tag field and cannot be sorted on")
         if direction not in ('asc', 'desc'):
             raise VplError(f"sort: '{direction}' is not asc/desc")
         frags.append(f"{cols[field][0]} {direction.upper()}")
@@ -357,6 +496,50 @@ def _parse_fields(body: str) -> FieldsStage:
     if not cols:
         raise VplError("fields: expected e.g. fields name, size_human, modified_at")
     return FieldsStage(cols)
+
+
+def _parse_tail(body: str) -> TailStage:
+    if not re.fullmatch(r'\d+', body.strip()):
+        raise VplError(f"tail: expected a number, got '{body.strip()}'")
+    return TailStage(int(body.strip()))
+
+
+def _parse_top(body: str, cols: Optional[Dict[str, Tuple[str, str]]] = None) -> List:
+    """`top N [field]` — pipeline alias for `sort -<field> | head N`."""
+    cols = cols or COLS
+    toks = body.split()
+    if not toks or not re.fullmatch(r'\d+', toks[0]) or len(toks) > 2:
+        raise VplError(f"top: expected 'top N [field]', got '{body.strip()}'")
+    field = toks[1].lower() if len(toks) > 1 else 'size'
+    if field not in cols:
+        raise VplError(f"top: cannot sort by '{field}' (fields: {', '.join(sorted(cols))})")
+    return [SortStage(f'{cols[field][0]} DESC'), HeadStage(int(toks[0]))]
+
+
+def _parse_bucket(body: str) -> BucketStage:
+    """`bucket <span>` — per-bucket counts at a fixed width (e.g. `bucket 1h`)."""
+    span = body.strip()
+    m = TIME_RE.match(span)
+    if not m:
+        raise VplError(f"bucket: expected a span like 1h, 3d or 90m, got '{span}'")
+    return BucketStage(span, int(float(m.group(1)) * TUNIT[m.group(2).lower()]))
+
+
+_TC_RE = re.compile(r'^(?:count(?:\s+by\s+(\w+))?|by\s+(\w+))$', re.I)
+
+
+def _parse_timechart(body: str,
+                     cols: Optional[Dict[str, Tuple[str, str]]] = None) -> TimechartStage:
+    """`timechart count [by <field>]` — count per time bucket (auto width)."""
+    body = body.strip()
+    m = _TC_RE.match(body)
+    if not m:
+        raise VplError(f"timechart: expected 'timechart count [by <field>]', got '{body}'")
+    cols = cols or COLS
+    group = (m.group(1) or m.group(2) or '').lower() or None
+    if group and group not in cols:
+        raise VplError(f"timechart: cannot group by '{group}' (fields: {', '.join(sorted(cols))})")
+    return TimechartStage(None, (group, cols[group][0]) if group else None)
 
 
 _AGG_RE = re.compile(r'^(count|sum|avg|min|max)\s*(?:\(\s*(\w+)\s*\))?(?:\s+as\s+(\w+))?$', re.I)
@@ -380,7 +563,7 @@ def _parse_stats(body: str, cols: Dict[str, Tuple[str, str]] = None) -> StatsSta
         if func != 'count':
             if col not in cols:
                 raise VplError(f"stats: {func}() needs a numeric field (size, modified, created)")
-            if cols[col][1] == 'text':
+            if cols[col][1] in ('text', 'tag'):
                 raise VplError(f"stats: {func}({col}) — {col} is not numeric")
             sql_col = cols[col][0]
         else:
@@ -413,6 +596,24 @@ def _parse_sourcetypes(body: str) -> SourcetypesStage:
 
 def _parse_fieldsummary(body: str) -> FieldSummaryStage:
     return FieldSummaryStage(_parse_limit(body, 'fieldsummary'))
+
+
+def _parse_dedupe(body: str) -> DedupeStage:
+    """`dedupe` / `dedupe fast` / `dedupe N` / `dedupe fast N`.
+
+    'fast' selects the fast-hash grouping key (first-1MB digest + size), the
+    same mode switch the Duplicates tab uses; N caps the number of groups.
+    """
+    toks = body.split()
+    if any(t.lower() == 'fast' for t in toks):
+        toks = [t for t in toks if t.lower() != 'fast']
+        fast = True
+    else:
+        fast = False
+    if len(toks) > 1 or (len(toks) == 1 and not re.fullmatch(r'\d+', toks[0])):
+        raise VplError(f"dedupe: expected 'dedupe [fast] [N]', got '{body.strip()}'")
+    limit = int(toks[0]) if toks else None
+    return DedupeStage(fast, limit)
 
 
 def _parse_index(body: str) -> IndexesStage:
@@ -479,6 +680,20 @@ def _parse_extract_add(body: str) -> ExtractAddStage:
     return ExtractAddStage(name, regex, sourcetype)
 
 
+def _parse_sourcetype_rm(body: str) -> SourcetypeRmStage:
+    name = body.strip().lower()
+    if not name:
+        raise VplError("sourcetype rm: expected 'sourcetype rm <name>'")
+    return SourcetypeRmStage(name)
+
+
+def _parse_extract_rm(body: str) -> ExtractRmStage:
+    name = body.strip().lower()
+    if not name:
+        raise VplError("extract rm: expected 'extract rm <name>'")
+    return ExtractRmStage(name)
+
+
 # --- pipeline parse -----------------------------------------------------------
 
 def _dispatch_index(body: str):
@@ -500,8 +715,14 @@ def _dispatch_sourcetype(body: str):
     rest = sub[1] if len(sub) > 1 else ''
     if cmd == 'add':
         return _parse_sourcetype_add(rest)
-    # bare `sourcetypes [N]` (registered under the plural name)
-    return _parse_sourcetypes(body)
+    if cmd in ('rm', 'remove', 'delete'):
+        return _parse_sourcetype_rm(rest)
+    # `sourcetype [N]` and `sourcetype <digits>` mean the sourcetype report
+    # (same as the plural `sourcetypes`); anything else is an unknown sub.
+    if cmd == '' or cmd.isdigit():
+        return _parse_sourcetypes(body)
+    raise VplError(f"sourcetype: unknown subcommand '{cmd}' "
+                   "(add | rm | <N> for the sourcetype report)")
 
 
 def _dispatch_extract(body: str):
@@ -510,20 +731,33 @@ def _dispatch_extract(body: str):
     rest = sub[1] if len(sub) > 1 else ''
     if cmd == 'add':
         return _parse_extract_add(rest)
-    raise VplError("extract: expected 'extract add <name> \"regex\" [sourcetype=…]'")
+    if cmd in ('rm', 'remove', 'delete'):
+        return _parse_extract_rm(rest)
+    raise VplError("extract: expected 'extract add <name> \"regex\" "
+                   "[sourcetype=…]' or 'extract rm <name>'")
 
 
 _STAGE_PARSERS = {
     'search': _parse_search, 'where': _parse_where, 'sort': _parse_sort,
-    'head': _parse_head, 'fields': _parse_fields, 'stats': _parse_stats,
+    'head': _parse_head, 'tail': _parse_tail, 'top': _parse_top,
+    'fields': _parse_fields, 'stats': _parse_stats,
+    'bucket': _parse_bucket, 'timechart': _parse_timechart,
     'sourcetypes': _parse_sourcetypes, 'fieldsummary': _parse_fieldsummary,
+    'dedupe': _parse_dedupe, 'duplicates': _parse_dedupe,
     'index': _dispatch_index, 'indexes': _dispatch_index,
     'sourcetype': _dispatch_sourcetype,
     'extract': _dispatch_extract,
 }
 
 # Commands that mutate ingestion config (run at execute time, not query time).
-_CONFIG_STAGES = (IndexAddStage, IndexRmStage, SourcetypeAddStage, ExtractAddStage)
+_CONFIG_STAGES = (IndexAddStage, IndexRmStage, SourcetypeAddStage, SourcetypeRmStage,
+                  ExtractAddStage, ExtractRmStage)
+
+# Stages that summarize the index instead of listing files: at most ONE per
+# pipeline (run_vpl lets the last report stage win, so stacking them silently
+# would half-apply the first — better to raise at parse time).
+_REPORT_STAGES = (StatsStage, SourcetypesStage, FieldSummaryStage, IndexesStage,
+                  BucketStage, TimechartStage)
 
 
 def parse_vpl(query: str, db=None) -> list:
@@ -533,17 +767,46 @@ def parse_vpl(query: str, db=None) -> list:
     stages = []
     for raw in _split_pipes(query):
         cmd, _, body = raw.partition(' ')
-        parser = _STAGE_PARSERS.get(cmd.lower())
+        cmd = cmd.lower()
+        parser = _STAGE_PARSERS.get(cmd)
         if parser is None:
             raise VplError(f"unknown command '{cmd}' "
                            f"(commands: {', '.join(_STAGE_PARSERS)})")
-        stages.append(parser(body, cols) if cmd.lower() in ('where', 'sort', 'stats')
-                      else parser(body))
+        if cmd == 'search':
+            # `tag:"x"` pairs are tag filters wearing a search stage's
+            # clothes: pull them out, keep the rest as FTS text, and let the
+            # executor AND the tag filters in (a file must carry the tag
+            # *and* match the text).
+            rest, tags = _extract_tag_filters(body)
+            if rest.strip():
+                stages.append(_parse_search(rest))
+            for t in tags:
+                stages.append(_parse_where(f'tag == "{t}"', cols))
+            continue
+        parsed = (parser(body, cols) if cmd in ('where', 'sort', 'stats', 'top', 'timechart')
+                  else parser(body))
+        stages.extend(parsed if isinstance(parsed, list) else [parsed])
+
+    reports = [s for s in stages if isinstance(s, _REPORT_STAGES)]
+    if len(reports) > 1:
+        names = ' | '.join(type(s).__name__[:-5].lower() for s in reports)
+        raise VplError(f"pipeline has {len(reports)} report stages ({names}): only the "
+                       "last one would win silently — use exactly one of stats / "
+                       "timechart / bucket / sourcetypes / fieldsummary / index list")
+    if any(isinstance(s, SortStage) for s in stages) and reports:
+        raise VplError("sort (or the top alias, which expands to sort + head) does not "
+                       "apply after a report stage — keep one 'head N'/'tail N' after "
+                       "the report if you want to slice its rows")
+    windows = [s for s in stages if isinstance(s, (HeadStage, TailStage))]
+    if len(windows) > 1:
+        raise VplError("pipeline has more than one window stage (head/tail/top): "
+                       "only one may apply — use at most one")
     if not any(isinstance(s, (SearchStage, WhereStage, StatsStage, SourcetypesStage,
-                              FieldSummaryStage, IndexesStage, _CONFIG_STAGES))
+                              FieldSummaryStage, DedupeStage, IndexesStage, BucketStage,
+                              TimechartStage, _CONFIG_STAGES))
                for s in stages):
         raise VplError("pipeline needs at least a search, where, or report command "
-                       "(index list / sourcetypes / fieldsummary)")
+                       "(index list / sourcetypes / fieldsummary / dedupe / bucket / timechart)")
     return stages
 
 
@@ -554,28 +817,35 @@ class VplResult:
         self.df, self.summary, self.total = df, summary, total
 
 
-def _build_base(stages: list, ctx: _Ctx = None):
-    """Shared FROM/WHERE fragment for a pipeline's search+where stages."""
+def _build_base(stages: list, ctx: _Ctx = None, tag_join: bool = False):
+    """Shared FROM/WHERE fragment for a pipeline's search+where stages.
+
+    tag_join adds `JOIN tags tg` — used when a query groups by the `tags`
+    field (rows are then per (file, tag) pair, which is what `stats … by
+    tags` counts). Tag *filters* need no join: they arrive as self-contained
+    EXISTS subqueries (alias `tgf`) inside the where SQL.
+    """
     searches = [s.match for s in stages if isinstance(s, SearchStage)]
     wheres = [s for s in stages if isinstance(s, WhereStage)]
     where_sql = ' AND '.join(w.sql for w in wheres) or '1=1'
     params: list = [p for w in wheres for p in w.params]
     # JSON-extracted field expressions are inlined into the SQL (not bound as
     # placeholders), so they never contribute params.
-
+    joins = ' JOIN content ON f.id = content.file_id' if searches else ''
+    if tag_join:
+        joins += ' JOIN tags tg ON tg.file_id = f.id'
     if searches:
         match = ' AND '.join(f"({m})" for m in searches)
-        base = ("FROM files f JOIN content ON f.id = content.file_id "
-                "WHERE content MATCH ? AND " + where_sql)
+        base = f"FROM files f{joins} WHERE content MATCH ? AND " + where_sql
         params.insert(0, match)
     else:
-        base = "FROM files f WHERE " + where_sql
+        base = "FROM files f" + joins + " WHERE " + where_sql
     return base, tuple(params)
 
 
 def add_time_range(stages: list, min_epoch, max_epoch) -> list:
     """Append a modified-time range (from the time picker) to a pipeline.
-    Config pipelines (index add/rm, sourcetype add, extract add) ignore it."""
+    Config pipelines (index add/rm, sourcetype add/rm, extract add/rm) ignore it."""
     if any(isinstance(s, _CONFIG_STAGES) for s in stages):
         return stages
     out = list(stages)
@@ -604,8 +874,11 @@ def vpl_field_counts(db, stages: list, field: str, limit: int = 12) -> list:
     ctx = _build_ctx(db, '')
     if field not in ctx.cols:
         raise VplError(f"field counts: unknown field '{field}'")
-    col = ctx.cols[field][0]
-    base, params = _build_base(stages, ctx)
+    col, vtype = ctx.cols[field]
+    # The `tags` facet lists individual tags, not tag sets: with the tags
+    # join every (file, tag) pair is one row, so a file tagged twice feeds
+    # two buckets and the sidebar offers one drill-down per tag.
+    base, params = _build_base(stages, ctx, tag_join=(vtype == 'tag'))
     cur = db._get_connection().cursor()
     cur.execute(f'SELECT {col} AS v, COUNT(*) AS n {base} '
                 f'GROUP BY {col} ORDER BY n DESC LIMIT ?', params + (limit,))
@@ -615,22 +888,33 @@ def vpl_field_counts(db, stages: list, field: str, limit: int = 12) -> list:
 _TIMELINE_LADDER = [60, 300, 900, 3600, 10800, 21600, 86400, 259200, 604800, 2592000]
 
 
-def vpl_timeline(db, stages: list, max_buckets: int = 40) -> list:
-    """Match counts bucketed by modified time: [(bucket_epoch, count), ...]."""
-    base, params = _build_base(stages)
-    cur = db._get_connection().cursor()
+def _pick_bucket_width(span: float, max_buckets: int = 40) -> float:
+    """Ladder rule: first width for which span/width fits in max_buckets buckets."""
+    for cand in _TIMELINE_LADDER:
+        if span / cand <= max_buckets:
+            return cand
+    return _TIMELINE_LADDER[-1]
+
+
+def _auto_bucket_width(cur, base: str, params: tuple, max_buckets: int = 40):
+    """Bucket width (seconds) covering the matched set's modified-time span,
+    or None when the set is empty. Same ladder rule as vpl_timeline."""
     cur.execute(f'SELECT MIN(modified_at_epoch) AS lo, MAX(modified_at_epoch) AS hi {base}',
                 params)
     row = cur.fetchone()
     lo, hi = row['lo'], row['hi']
     if lo is None or hi is None:
+        return None
+    return _pick_bucket_width(max(1.0, hi - lo), max_buckets)
+
+
+def vpl_timeline(db, stages: list, max_buckets: int = 40) -> list:
+    """Match counts bucketed by modified time: [(bucket_epoch, count), ...]."""
+    base, params = _build_base(stages)
+    cur = db._get_connection().cursor()
+    w = _auto_bucket_width(cur, base, params, max_buckets)
+    if w is None:
         return []
-    span = max(1.0, hi - lo)
-    w = _TIMELINE_LADDER[-1]
-    for cand in _TIMELINE_LADDER:
-        if span / cand <= max_buckets:
-            w = cand
-            break
     cur.execute(f'SELECT (CAST(modified_at_epoch / ? AS INTEGER) * ?) AS b, COUNT(*) AS n '
                 f'{base} GROUP BY b ORDER BY b', (w, w) + params)
     return [(r['b'], r['n']) for r in cur.fetchall()]
@@ -638,7 +922,13 @@ def vpl_timeline(db, stages: list, max_buckets: int = 40) -> list:
 
 _SUMMARY_FIELDS = ['name', 'full_path', 'extension', 'file_type', 'file_category',
                    'size_bytes', 'md5', 'sha256', 'created_at', 'modified_at',
-                   'content_available', 'index_name', 'sourcetype']
+                   'content_available', 'index_name', 'sourcetype', 'tags']
+
+# `tags` has no column to count: as a per-file scalar subquery it is the
+# file's tag list (NULL when untagged), so `distinct` reads as distinct tag
+# sets and `coverage` as the share of files carrying at least one tag.
+_SUMMARY_EXPRS = {'tags': "(SELECT group_concat(tg.tag, ',') FROM tags tg "
+                         "WHERE tg.file_id = f.id)"}
 
 
 def _human_bytes(n) -> str:
@@ -689,9 +979,20 @@ def _run_config(db, cfg: list) -> VplResult:
             elif isinstance(s, SourcetypeAddStage):
                 store.add_sourcetype(s.name, s.exts, s.path_contains, s.content_regex)
                 actions.append(f"sourcetype add {s.name}")
+            elif isinstance(s, SourcetypeRmStage):
+                # Name-based: clear EVERY rule row with this name (the table
+                # has no unique constraint; deleting only the first row left
+                # duplicate rules active).
+                if not store.delete_sourcetype_by_name(s.name):
+                    raise VplError(f"sourcetype rm: no sourcetype named '{s.name}'")
+                actions.append(f"sourcetype rm {s.name}")
             elif isinstance(s, ExtractAddStage):
                 store.add_field(s.name, s.regex, s.sourcetype)
                 actions.append(f"extract add {s.name}")
+            elif isinstance(s, ExtractRmStage):
+                if not store.delete_field_by_name(s.name):
+                    raise VplError(f"extract rm: no extraction named '{s.name}'")
+                actions.append(f"extract rm {s.name}")
         stats = store.reindex_all()
     except IngestionError as e:
         raise VplError(str(e))
@@ -709,10 +1010,18 @@ def _index_id(store, name: str) -> int:
     raise VplError(f"index rm: no index named '{name}'")
 
 
+def _slice_window(df: pd.DataFrame, win) -> pd.DataFrame:
+    """head keeps the first n rows, tail the last n (of the ordered result)."""
+    if win is None or len(df) <= win.n:
+        return df
+    keep = df.head(win.n) if isinstance(win, HeadStage) else df.tail(win.n)
+    return keep.reset_index(drop=True)
+
+
 def run_vpl(db, stages: list, default_limit: int = DEFAULT_LIMIT) -> VplResult:
     """Translate the parsed pipeline to SQL and run it against the index."""
-    # Config commands (index add/rm, sourcetype add, extract add) mutate the
-    # ingestion settings, then recompute derived columns and report.
+    # Config commands (index add/rm, sourcetype add/rm, extract add/rm) mutate
+    # the ingestion settings, then recompute derived columns and report.
     cfg = [s for s in stages if isinstance(s, _CONFIG_STAGES)]
     if cfg:
         return _run_config(db, cfg)
@@ -720,19 +1029,26 @@ def run_vpl(db, stages: list, default_limit: int = DEFAULT_LIMIT) -> VplResult:
     ctx = _build_ctx(db, '')
     searches = [s.match for s in stages if isinstance(s, SearchStage)]
     sort = next((s for s in reversed(stages) if isinstance(s, SortStage)), None)
-    head = min((s.n for s in stages if isinstance(s, HeadStage)), default=default_limit)
+    # parse_vpl rejects two window stages and window/sort/report mixes, so this
+    # pick never has to choose between competing slices (no silent half-apply).
+    win = next((s for s in reversed(stages) if isinstance(s, (HeadStage, TailStage))), None)
+    head = win.n if isinstance(win, HeadStage) else default_limit
+    win_tag = '' if win is None else f" | {type(win).__name__[:-5].lower()} {win.n}"
     fields = next((s for s in reversed(stages) if isinstance(s, FieldsStage)), None)
     stats = next((s for s in reversed(stages) if isinstance(s, StatsStage)), None)
     styp = next((s for s in reversed(stages) if isinstance(s, SourcetypesStage)), None)
     fsum = next((s for s in reversed(stages) if isinstance(s, FieldSummaryStage)), None)
+    dedupe = next((s for s in reversed(stages) if isinstance(s, DedupeStage)), None)
     idx = next((s for s in stages if isinstance(s, IndexesStage)), None)
+    bucket = next((s for s in reversed(stages) if isinstance(s, BucketStage)), None)
+    tchart = next((s for s in reversed(stages) if isinstance(s, TimechartStage)), None)
 
     conn = db._get_connection()
     cur = conn.cursor()
 
     if idx:
-        df = _run_index_list(db)
-        return VplResult(df, 'index list', len(df))
+        df = _slice_window(_run_index_list(db), win)
+        return VplResult(df, 'index list' + win_tag, len(df))
 
     base, params = _build_base(stages, ctx)
 
@@ -740,35 +1056,101 @@ def run_vpl(db, stages: list, default_limit: int = DEFAULT_LIMIT) -> VplResult:
         cur.execute(f'SELECT extension, file_type, COUNT(*) AS count {base} '
                     f'GROUP BY extension, file_type ORDER BY count DESC LIMIT ?',
                     tuple(params) + (styp.limit,))
-        df = pd.DataFrame([dict(r) for r in cur.fetchall()])
-        return VplResult(df, f'sourcetypes top {styp.limit}', len(df))
+        df = _slice_window(pd.DataFrame([dict(r) for r in cur.fetchall()]), win)
+        return VplResult(df, f'sourcetypes top {styp.limit}' + win_tag, len(df))
 
     if fsum:
         cols = _SUMMARY_FIELDS[:fsum.limit]
         frags = ['COUNT(*) AS total']
         for i, c in enumerate(cols):
-            frags.append(f'COUNT(DISTINCT {c}) AS d{i}')
-            frags.append(f'COUNT({c}) AS c{i}')
+            expr = _SUMMARY_EXPRS.get(c, c)
+            frags.append(f'COUNT(DISTINCT {expr}) AS d{i}')
+            frags.append(f'COUNT({expr}) AS c{i}')
         cur.execute(f'SELECT {", ".join(frags)} {base}', tuple(params))
         row = cur.fetchone()
         total = row['total'] or 0
         rows = [{'field': c, 'distinct': row[f'd{i}'],
-                 'coverage': f"{round(row[f'c{i}'] * 100 / total)}%" if total else '0%'}
+                 'coverage': (f"{round(row[f'c{i}'] * 100 / total)}%" if total else '0%')}
                 for i, c in enumerate(cols)]
-        df = pd.DataFrame(rows)
-        return VplResult(df, 'fieldsummary', len(df))
+        df = _slice_window(pd.DataFrame(rows), win)
+        return VplResult(df, 'fieldsummary' + win_tag, len(df))
+
+    if bucket is not None or tchart is not None:
+        # Time-bucket reports (`bucket <span>`, `timechart count [by <field>]`):
+        # the user-callable form of the internal vpl_timeline bucketing — one row
+        # per time bucket (and, with `by`, per bucket+series), oldest bucket first.
+        # timechart picks its width from the ladder automatically; both cap output
+        # at stage.limit rows (default 500, mirroring stats).
+        t_w = tchart.width if tchart is not None else bucket.width
+        if tchart is not None and tchart.width is None:
+            t_w = _auto_bucket_width(cur, base, params)
+            if t_w is None:                      # empty match set → no buckets
+                return VplResult(pd.DataFrame(), 'timechart: count (empty result)', 0)
+        t_limit = tchart.limit if tchart is not None else bucket.limit
+        group = tchart.group if tchart is not None else None
+        if group:
+            gfield, gexpr = group
+            sql = (f'SELECT (CAST(modified_at_epoch / ? AS INTEGER) * ?) AS _bucket, '
+                   f'{gexpr} AS _series, COUNT(*) AS _count {base} '
+                   f'GROUP BY _bucket, _series ORDER BY _bucket, _count DESC LIMIT ?')
+            cur.execute(sql, (t_w, t_w) + params + (t_limit,))
+            df = pd.DataFrame([{'bucket': r['_bucket'], 'series': r['_series'],
+                                'count': r['_count']} for r in cur.fetchall()],
+                              columns=['bucket', 'series', 'count'])
+            label = f'timechart: count by {gfield}'
+        else:
+            sql = (f'SELECT (CAST(modified_at_epoch / ? AS INTEGER) * ?) AS _bucket, '
+                   f'COUNT(*) AS _count {base} GROUP BY _bucket ORDER BY _bucket LIMIT ?')
+            cur.execute(sql, (t_w, t_w) + params + (t_limit,))
+            df = pd.DataFrame([{'bucket': r['_bucket'], 'count': r['_count']}
+                               for r in cur.fetchall()],
+                              columns=['bucket', 'count'])
+            label = (f'bucket {bucket.span}' if bucket is not None else 'timechart: count')
+        df = _slice_window(df, win)
+        return VplResult(df, label + win_tag, len(df))
 
     if stats:
+        # Grouping by tags counts (file, tag) pairs — one row per tag, so a
+        # file tagged twice lands in two buckets. That's per-tag accounting,
+        # which is what `count by tags` is for; `count by ext` stays per-file.
+        if stats.group == 'tg.tag':
+            base, params = _build_base(stages, ctx, tag_join=True)
         sql = f'SELECT {stats.select} {base}'
         if stats.group:
             sql += f' GROUP BY {stats.group} ORDER BY 2 DESC LIMIT 500'
         cur.execute(sql, tuple(params))
-        df = pd.DataFrame([dict(r) for r in cur.fetchall()])
-        return VplResult(df, f"stats: {stats.select}", len(df))
+        df = _slice_window(pd.DataFrame([dict(r) for r in cur.fetchall()]), win)
+        return VplResult(df, f"stats: {stats.select}" + win_tag, len(df))
+
+    if dedupe:
+        # F9: one query path with the Duplicates tab — both group through
+        # duplicates.find_duplicate_groups. Here the pipeline's own
+        # FROM/WHERE fragment (search + where stages, plus any time-range
+        # where) scopes the grouped set; a bare `dedupe` groups the whole
+        # index, like the Duplicates tab. `fast` keys on (first-1MB hash,
+        # size) instead of the full digest.
+        groups = find_duplicate_groups(
+            db, scope=(base, params), fast_hash=dedupe.fast,
+            limit=dedupe.limit if dedupe.limit is not None else DEFAULT_LIMIT)
+        df = pd.DataFrame([{'hash': g['hash'], 'count': g['count'],
+                            'size': g['size'], 'paths': json.dumps(g['paths'])}
+                           for g in groups])
+        return VplResult(df, f"dedupe{' (fast)' if dedupe.fast else ''}: "
+                             f"{len(groups)} group(s)", len(df))
 
     order = sort.order if sort else ('bm25(content) ASC' if searches else 'modified_at_epoch DESC')
-    sql = f'SELECT f.* {base} ORDER BY {order} LIMIT ?'
-    cur.execute(sql, tuple(params) + (head,))
+    if isinstance(win, TailStage):
+        # tail N = the LAST n rows of the ordered set: count the matches, then
+        # read the window [total-n, total) straight from SQL. total stays the
+        # full match count (shown < total), same display semantics as head.
+        cur.execute(f'SELECT COUNT(*) AS n {base}', tuple(params))
+        total = cur.fetchone()['n']
+        sql = f'SELECT f.* {base} ORDER BY {order} LIMIT ? OFFSET ?'
+        cur.execute(sql, tuple(params) + (win.n, max(0, total - win.n)))
+    else:
+        sql = f'SELECT f.* {base} ORDER BY {order} LIMIT ?'
+        cur.execute(sql, tuple(params) + (head,))
+        total = None
     df = pd.DataFrame([dict(r) for r in cur.fetchall()])
 
     # Surface extracted fields as real columns (json_extract of extracted_json).
@@ -784,11 +1166,12 @@ def run_vpl(db, stages: list, default_limit: int = DEFAULT_LIMIT) -> VplResult:
             if name not in df.columns:
                 df[name] = [by_id.get(i, {}).get(name) for i in ids]
 
-    total = len(df)
-    if len(df) >= head:  # cheap total count only when we hit the cap
-        count_sql = f'SELECT COUNT(*) AS n {base}'
-        cur.execute(count_sql, tuple(params))
-        total = cur.fetchone()['n']
+    if total is None:
+        total = len(df)
+        if len(df) >= head:  # cheap total count only when we hit the cap
+            count_sql = f'SELECT COUNT(*) AS n {base}'
+            cur.execute(count_sql, tuple(params))
+            total = cur.fetchone()['n']
 
     if fields:
         missing = [c for c in fields.cols if c not in df.columns and c not in ctx.cols]
@@ -802,6 +1185,7 @@ def run_vpl(db, stages: list, default_limit: int = DEFAULT_LIMIT) -> VplResult:
         'where …' if isinstance(s, WhereStage) else
         s.order if isinstance(s, SortStage) else
         f'head {s.n}' if isinstance(s, HeadStage) else
+        f'tail {s.n}' if isinstance(s, TailStage) else
         'fields ' + ', '.join(s.cols) if isinstance(s, FieldsStage) else ''
         for s in stages)
     return VplResult(df, summary, total)

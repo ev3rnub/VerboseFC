@@ -1,7 +1,7 @@
 # 05 — Support Services
 
 Files: `src/scan_runner.py` (282 L), `src/watcher.py` (101 L),
-`src/saved_searches.py` (202 L), `src/scheduled_runner.py` (30 L),
+`src/saved_searches.py` (237 L), `src/scheduled_runner.py` (30 L),
 `src/file_actions.py` (105 L), `src/enhanced_features.py` (139 L),
 `src/ux_enhancements.py` (384 L), `src/db_stats.py` (141 L).
 
@@ -10,7 +10,7 @@ Files: `src/scan_runner.py` (282 L), `src/watcher.py` (101 L),
 - Module constants: `SKIP_NAMES = {"thumbs.db","$desktop.ini",".ds_store"}` L15;
   `SKIP_DIRS = {".trash","$recycle.bin","system volume information"}` L17 — never
   descended (trash can be network-backed and hang). Hash-mode constants
-  `FULL/FAST/NONE` L20–22 are **unused by the UI** — the app passes explicit
+  `FULL/FAST/NONE` are **removed** (they were unused by the UI) — the app passes explicit
   `{'md5': bool, 'sha256': bool, 'fast_limit': int|None}` with `fast_limit =
   1024*1024` (`verboseFC.py` L35, L439).
 - `get_human_size(size)` L25.
@@ -102,15 +102,20 @@ Methods:
   `run_vpl(self.db, stages)` → `{'result_count': res.total, 'top_rows': JSON of
   df.head(10) restricted to ('name','size_human','modified_at')}`; on any exception
   returns `{'result_count': None, 'error': str(e)}` — **failures are stored, not raised**.
-- `record_run(saved_id, outcome)` L154–163 inserts the run + updates `last_run_at`.
-- `run_due(now=None)` L165–176: runs each row where
+- `record_run(saved_id, outcome)` L187–196 inserts the run + updates `last_run_at`.
+- `run_due(now=None)` L198–209: runs each row where
   `schedule_minutes IS NOT NULL AND (last_run_at IS NULL OR last_run_at <= now − schedule_minutes*60)`; returns count.
 
-`SchedulerThread(threading.Thread)` L179–202: daemon, name `verbosefc-scheduler`,
-`interval=20.0`; `run()` L189 loops `store.run_due()`, records/clears `last_error`
-(retried next tick), then `_stop.wait(interval)` **twice** (L198–199) →
-**effective ~40 s cadence**. `stop()` L201. Started lazily by
-`search_page._ensure_scheduler`, which surfaces `last_error` as a UI warning.
+`SchedulerThread(threading.Thread)` L212–237: daemon, name `verbosefc-scheduler`;
+`run()` L222–234 loops `store.run_due()`, records/clears `last_error` (retried
+next tick), then **one** `_stop.wait(interval)` per cycle (L234) → cadence =
+the interval, exactly. `stop()` L236–237. Interval default
+`DEFAULT_SCHEDULER_INTERVAL = 20.0` L25, resolved by `load_scheduler_interval()`
+L28–46 from `[scheduler].interval_seconds` in `.streamlit/app.toml`
+(missing/bad/non-positive value → default; restart the app to apply — the cron
+path `scheduled_runner.py` runs on its own schedule and ignores this).
+`search_page._ensure_scheduler` reads it at thread start, passes it to the
+constructor, and surfaces `last_error` as a UI warning.
 
 ## `scheduled_runner.py` — headless cron entry
 
@@ -157,7 +162,7 @@ Docstring L1–7: Phase-3 drafts (`AdvancedSearch`, `SearchCache`,
 ## `ux_enhancements.py` — suggestions & feedback
 
 Docstring L1–6: `VisualEnhancements` removed 11/05.
-- `SearchSuggestions` L13–205: `_create_suggestions_table()` L32–49 re-declares
+- `SearchSuggestions` L13–239: `_create_suggestions_table()` L32–49 re-declares
   `search_suggestions` + `idx_suggestions_term`.
   `get_from_indexed_content(prefix, limit=10)` L51–100: two `LIKE %prefix%` queries —
   `DISTINCT name` (tagged `filename`/`content`) and `DISTINCT content_preview`
@@ -166,18 +171,25 @@ Docstring L1–6: `VisualEnhancements` removed 11/05.
   `get_suggestions(prefix)` L134–156 merges content+history, deduped by `text`.
   `add_popular_term(term, category='general')` L158–184 upserts
   (`count = count + 1` else insert `suggestion_type='popular'`);
-  `get_popular_terms(limit=10)` L186–205. Tables touched: `files`,
-  `search_history`, `search_suggestions`. ⚠️ Nothing in the shipped UI calls
-  `add_popular_term`, so the popular-terms table stays empty.
-- `SearchFeedback` L208–384 (presentation only, writes no tables):
-  `format_feedback(query, results_count, execution_time, parsed_info=None)` L222–281
+  `get_popular_terms(limit=10)` lists the global top-N;
+  `get_popular_terms_by_prefix(prefix, limit=10)` filters in SQL
+  (`LIKE ? ESCAPE '\\'` + `ORDER BY count DESC LIMIT ?`) so prefix lookup
+  isn't capped by the global top-N. Tables touched: `files`,
+  `search_history`, `search_suggestions`. Two feeds keep `search_suggestions`
+  alive: the Search tab's VPL path (`search_page._execute` →
+  `_count_search_terms` — the product path, records the typed search-stage
+  terms) and `SearchEngine.search()` (test-only helper, records its parsed
+  keywords), so repeated terms accumulate counts (t_3e896ff8; before F1
+  nothing called `add_popular_term` and the table stayed empty).
+- `SearchFeedback` (presentation only, writes no tables):
+  `format_feedback(query, results_count, execution_time, parsed_info=None)`
   → dict `{query, results_count, execution_time_ms, executed_at: None, suggestions,
   time_label, time_color, result_label, result_color}`; timing bands `<0.1s` "Very
-  fast", `<1.0s` "Fast", `<2.0s` "Moderate", else "Slow" (L248–259); result bands
+  fast", `<1.0s` "Fast", `<2.0s` "Moderate", else "Slow" (L282–293); result bands
   `0` "No results found", `<10` "Low results", `<100` "Good results", else "Many
-  results" (L262–273); zero results → `_get_refinement_suggestions` L283–301,
-  `>50` → `_get_narrowing_suggestions` L303–320; `_parse_query` L322–345;
-  `get_search_summary(...)` L347–384.
+  results" (L296–307); zero results → `_get_refinement_suggestions` L317–335,
+  `>50` → `_get_narrowing_suggestions` L337–354; `_parse_query` L356–379;
+  `get_search_summary(...)` L381–418.
 
 ## `db_stats.py` — Database tab stats
 
@@ -212,5 +224,8 @@ Docstring L1–6: `VisualEnhancements` removed 11/05.
   `reindex_all` commits every 500 rows to avoid holding the write lock.
 - `SearchDatabase.clear_all()` does **not** clear `watch_alerts`, `saved_searches`,
   `scheduled_runs`, or `ingest_*`.
-- Reserved-but-unused tables (`index_state`, `index_versions`, `search_cache`) are
-  still created, still listed by `db_stats.row_counts`, and still emptied by `clear_all`.
+- `index_state`, `index_versions` and `search_cache` are **retired**: never
+  written, no longer created, and dropped from older index files by a schema
+  migration (gone from `db_stats.row_counts` and from `clear_all` too).
+  `row_counts` enumerates `sqlite_master` dynamically, so the Database tab
+  renders the same way for old and new index files either way.

@@ -153,7 +153,61 @@ def main():
     assert any(f['field'] == 'errkind' and f['sample'] == 'connection' for f in fs), fs
     print("12. store stats helpers ok")
 
+    # --- VPL config remove commands (sourcetype rm / extract rm) ----------------
+    # All sourcetype rules were wiped in 10; add one back via VPL, then rm it.
+    r = run_vpl(db, parse_vpl('sourcetype add pngtype exts=png', db))
+    assert _names(run_vpl(db, parse_vpl('where sourcetype==pngtype', db))) == ['photo.png']
+    r = run_vpl(db, parse_vpl('sourcetype rm pngtype', db))
+    assert 'applied 1' in r.summary, r.summary
+    assert list(r.df['action']) == ['sourcetype rm pngtype'], r.df
+    r = run_vpl(db, parse_vpl('where sourcetype==pngtype', db))
+    assert _names(r) == [], _names(r)  # rule gone…
+    r = run_vpl(db, parse_vpl('where sourcetype==image', db))
+    assert _names(r) == ['photo.png'], _names(r)  # …photo.png back to its category
+    # duplicate-add (no unique constraint): rm must clear EVERY row with the
+    # name — pre-fix only the first row went, so the duplicate kept matching.
+    r = run_vpl(db, parse_vpl('sourcetype add pngtype exts=png', db))
+    r = run_vpl(db, parse_vpl('sourcetype add pngtype exts=png', db))
+    r = run_vpl(db, parse_vpl('sourcetype rm pngtype', db))
+    r = run_vpl(db, parse_vpl('where sourcetype==pngtype', db))
+    assert _names(r) == [], _names(r)  # both duplicate rows gone
+    r = run_vpl(db, parse_vpl('where sourcetype==image', db))
+    assert _names(r) == ['photo.png'], _names(r)
+    # extract rm: errkind + errword still live until removed here via VPL
+    r = run_vpl(db, parse_vpl('extract rm errkind', db))
+    assert 'applied 1' in r.summary, r.summary
+    r = run_vpl(db, parse_vpl('extract rm errword', db))
+    assert 'applied 1' in r.summary, r.summary
+    cur = db._get_connection().cursor()
+    cur.execute('SELECT COUNT(*) AS n FROM files WHERE extracted_json IS NOT NULL')
+    assert cur.fetchone()['n'] == 0, 'extracted_json not re-derived'
+    print("13. sourcetype rm / extract rm re-derive ok")
+
+    # --- remove-command error handling (no silent fall-through) -------------------
+    for bad in ['sourcetype rm nosuchtype', 'extract rm nosuchfield',
+                'sourcetype frobnicate x', 'extract drop x',
+                'sourcetype rm', 'extract rm']:
+        try:
+            run_vpl(db, parse_vpl(bad, db))
+            raise AssertionError(f"'{bad}' should have raised")
+        except VplError:
+            pass
+    print("14. remove-command error handling ok")
+
     print("ALL INGESTION TESTS PASSED")
+
+
+def run():
+    """F14 harness wrapper: ONE call-through point for this suite.
+
+    The checks are assert-based, so calling main() here propagates any
+    failed assertion to pytest exactly as it aborts the plain-script run.
+    """
+    main()
+
+
+def test_script():
+    run()
 
 
 if __name__ == "__main__":

@@ -12,9 +12,11 @@ Files: `src/db.py` (657 L), `src/indexer.py` (400 L), `src/content_extractor.py`
   `row_factory = sqlite3.Row`, runs `_initialize_schema()` once per thread.
   `_ensure_connection()` L238 is the same bootstrap for readers.
 - `close()` L640 closes only the calling thread's connection; `__del__` L646 swallows errors.
-- **Pragmas:** only `PRAGMA busy_timeout=10000` (L71). WAL is deliberately **not**
-  enabled (comment L72–73: default rollback journal is used for thread safety).
-  `db_stats.py` opens its own read-only connection (`timeout=10`).
+- **Pragmas:** `PRAGMA foreign_keys=ON` (set in `_connect()` on every fresh
+  connection, before any statement) and `PRAGMA busy_timeout=10000`. WAL is
+  deliberately **not** enabled (comment: default rollback journal is used for
+  thread safety). `db_stats.py` opens its own read-only connection (`timeout=10`)
+  and therefore does not enforce FKs — harmless, it only reads.
 - `get_database(db_path=None)` L655 is a **plain factory, not a singleton** — the app
   caches its own instance in `db_holder`/`st.session_state['db']`.
 
@@ -42,15 +44,23 @@ fts5(file_id UNINDEXED, preview, full_content, tokenize='porter unicode61')
 matched internal row ids (false positives).
 
 **`tags`** (L115–124): `id` PK, `file_id` FK→files ON DELETE CASCADE, `tag`,
-`created_at`, `UNIQUE(file_id, tag)`. Not used by the shipped UI.
+`created_at`, `UNIQUE(file_id, tag)`. Live since F11: tag CRUD
+(`add_tag`/`remove_tag`/`tags_for`/`search_by_tag`; tags stored trimmed +
+case-folded), Events-tab chips + the VPL `tag:`/`tag==` filter. Tag writes are
+one-statement transactions so the UI never holds the write lock long; the FK
+is *enforced* (`foreign_keys=ON`), and `delete_file`/`delete_file_by_path`
+also delete tags explicitly — file rows and their tags must leave together.
 
-**`search_history`** (L127–136): `id`, `query`, `timestamp`, `result_count`,
-`category`, `query_hash UNIQUE`; index `idx_history_timestamp(timestamp DESC)`.
+**`search_history`**: `id`, `query`, `timestamp`, `result_count`, `query_type`,
+`query_hash UNIQUE`; index `idx_history_timestamp(timestamp DESC)`. Older index
+files carry a misnamed `category` column here (it always held the query kind,
+e.g. `'fts'`); the rename migration renames it to `query_type` in place.
 
-**Reserved (created, never written by the UI):** `index_state` (L145–153),
-`index_versions` (L159–166), `search_cache` (L169–179) with indexes
-`idx_state_hash`, `idx_cache_hash`, `idx_cache_expires`. Kept so old index files load
-and `clear_all` has something to empty (comment L142–144).
+**Retired (no longer created):** `index_state`, `index_versions`, `search_cache`
+with `idx_state_hash`, `idx_cache_hash`, `idx_cache_expires`. Nothing ever wrote
+them — query results run live off FTS5 and per-file freshness rides on
+`files.modified_at_epoch`. `_drop_reserved_tables` drops them from older index
+files on first open, so old and new files converge on one schema.
 
 **`search_suggestions`** (L190–199): `id`, `term`, `category`, `suggestion_type`,
 `count`, `created_at`; index `idx_suggestions_term`.
@@ -61,11 +71,15 @@ and `clear_all` has something to empty (comment L142–144).
 **File indexes:** `idx_files_path(full_path)`, `idx_files_extension(extension)`,
 `idx_files_category(file_category)`, `idx_files_modified(modified_at_epoch)` (L223–232).
 
-### FTS migration — `_migrate_fts_file_id(conn)` L31–63
-Class lock `_fts_migration_lock` L29; called from `_initialize_schema` L112. If
-`sqlite_master.sql` for `content` lacks `unindexed`: create `content_v2` with
-`file_id UNINDEXED`, copy rows, `DROP TABLE content`, rename. `OperationalError` →
-rollback (another connection already did it). Rows preserved; no-op afterwards.
+### Schema migrations (all run from `_initialize_schema`; no-ops on fresh files)
+- `_migrate_fts_file_id(conn)` — class lock `_fts_migration_lock`; if the stored
+  SQL for `content` lacks `unindexed`: create `content_v2` with `file_id
+  UNINDEXED`, copy rows, `DROP TABLE content`, rename. Rows preserved;
+  `OperationalError` → rollback (another connection already did it).
+- `_drop_reserved_tables(conn)` — `DROP TABLE` on `index_state`, `index_versions`
+  and `search_cache` when `sqlite_master` still lists them (their indexes go too).
+- `_rename_history_category(conn)` — `ALTER TABLE search_history RENAME COLUMN
+  category TO query_type` (SQLite ≥ 3.25) while the old column name is present.
 
 ### File upsert / CRUD
 - `insert_file(file_data) -> int` L245: upsert on `full_path` — UPDATE all 16
@@ -74,9 +88,10 @@ rollback (another connection already did it). Rows preserved; no-op afterwards.
   `content (file_id, preview, full_content)`); single `commit()` L344.
 - `get_file_by_id` L347, `get_file_by_path` L358, `delete_file_by_path` L369 and
   `delete_file(file_id)` L537 (both delete FTS rows first), `clear_all()` L552.
-- ⚠️ `clear_all()` clears `content, tags, files, search_history, index_state,
-  index_versions, search_cache, search_suggestions` — it does **not** clear
-  `watch_alerts`, `saved_searches`, `scheduled_runs`, or the `ingest_*` tables.
+- ⚠️ `clear_all()` clears `content, tags, files, search_history, search_suggestions`
+  — it does **not** clear `watch_alerts`, `saved_searches`, `scheduled_runs`, or
+  the `ingest_*` tables. (The retired `index_state`/`index_versions`/`search_cache`
+  entries left this list when the tables were dropped from the schema.)
 
 ### Search / listing
 - `search_files(query, limit=100, offset=0)` L392:
@@ -100,9 +115,19 @@ rollback (another connection already did it). Rows preserved; no-op afterwards.
 `acknowledge_all_alerts` L614, `clear_alerts` L622.
 
 ### Duplicates
-No duplicate queries in `db.py` — it only stores `md5`/`sha256`. The Duplicates tab
-groups the scan **DataFrame** in `verboseFC.py` L587–600 (`sha256` preferred;
-fast-hash mode adds `size_bytes` to the group key).
+No duplicate queries in `db.py` — it only stores `md5`/`sha256`. Since F9 the
+grouping lives in **`src/duplicates.py`**: `find_duplicate_groups(db, scope,
+fast_hash, hash_col, limit, return_files)` runs the group-by in SQL over the
+`files` table (sha256 preferred, md5 fallback, `''`/`'ERROR'` hashes always
+skipped; fast-hash mode keys on `(hash, size_bytes)`). `scope` is an optional
+VPL `FROM/WHERE` fragment + params (`vpl_parser._build_base` output) so
+`search … | dedupe` groups only the matched set; without it the whole index is
+grouped. `check_group_copies(db, group)` is the cross-copy drift checker (F10
+watchlist will consume it): reports which stored copies are still present,
+which went missing, and which new indexed path now shares the hash — trusted
+from stored digests, no re-hashing. The Duplicates tab and the VPL `dedupe`
+report stage both read this module (one query path), so duplicate answers
+survive app restarts — they are index queries now, not scan by-products.
 
 ## 2. `indexer.py` — `FileIndexer` / `AsyncIndexer`
 
@@ -111,19 +136,24 @@ hash_md5=True, hash_sha256=True, fast_hash_mb=0.0)` L18–36.
 `_stats` keys L37–45: `total, indexed, skipped, errors, content_extracted,
 content_skipped, error_samples`.
 
-**Per-file pipeline** `_process_single_file` L129–181:
-1. `_get_file_stats` L47 — `time.ctime` strings + raw epochs.
-2. `_compute_hashes` L69–102 — 4096-byte chunks; disabled hash → `""`;
+**Per-file pipeline** `_process_single_file` (takes optional `scan_hashes` from the
+scan hash phase — reuse skips the re-read, see `01-architecture.md` pipeline note):
+1. `_get_file_stats` — `time.ctime` strings + raw epochs.
+2. Hashes: `_reusable_hashes` returns the scan-phase `(md5, sha256)` when every
+   stored hash is present and usable (no second file read; identical settings make
+   it byte-identical to a recompute, so Duplicates group keys are unchanged);
+   falls back to `_compute_hashes` — 4096-byte chunks; disabled hash → `""`;
    `fast_hash_mb>0` reads only that prefix; any read exception → `"ERROR"` for
-   enabled hashes.
-3. `extractor.categorize_file` + `get_file_type_display` (L142–143).
-4. Content gate `_should_extract_content` L117: skips ignored names
-   (`_is_ignored_name` L104: `thumbs.db`, `$desktop.ini`) and oversized files
-   (`_content_too_large` L108–115: `size_bytes > max_content_size`;
+   enabled hashes. Watchlist/incremental and standalone `index_files()` calls
+   carry no `scan_hashes` and therefore always hash on their own.
+3. `extractor.categorize_file` + `get_file_type_display`.
+4. Content gate `_should_extract_content`: skips ignored names
+   (`_is_ignored_name`: `thumbs.db`, `$desktop.ini`) and oversized files
+   (`_content_too_large`: `size_bytes > max_content_size`;
    `max_content_size = 0` disables the gate). Oversized files are indexed
-   metadata-only and counted in `content_skipped` (L154–157).
-5. `extractor.extract_content` L151 → returns the `file_data` dict L159–178.
-   Failures → `_note_error` L123 (≤5 `error_samples` of `"name: ExcType: msg"`), return `None`.
+   metadata-only and counted in `content_skipped`.
+5. `extractor.extract_content` → returns the `file_data` dict.
+   Failures → `_note_error` (≤5 `error_samples` of `"name: ExcType: msg"`), return `None`.
 
 **Batch API:**
 - `index_file(path, callback=None)` L183.
@@ -139,10 +169,10 @@ content_skipped, error_samples`.
   `progress_callback(i, total, str(path))` L334.
 - `get_stats()` L338; `refresh_index` L342 = `db.clear_all()` + `index_directory`.
 
-**`AsyncIndexer`** L354 — asyncio wrapper with its own `ThreadPoolExecutor(4)`;
-each `index_directory_async`/`index_file_async` constructs a **new** `FileIndexer`;
-`cancel_indexing()` L389 cancels `self._indexing_task`, which is never assigned
-(dead code). Not used by the Streamlit app. `create_indexer(db_path=None, …)` L396 factory.
+**`AsyncIndexer`** — asyncio wrapper with its own `ThreadPoolExecutor(4)`;
+each `index_directory_async`/`index_file_async` constructs a **new** `FileIndexer`.
+`cancel_indexing()` (which cancelled a never-assigned `self._indexing_task` —
+dead code) was removed in F2. Not used by the Streamlit app. `create_indexer(db_path=None, …)` factory.
 
 ## 3. `content_extractor.py` — `ContentExtractor`
 
@@ -164,29 +194,34 @@ each `index_directory_async`/`index_file_async` constructs a **new** `FileIndexe
 
 `TEXT_EXTENSIONS` L37: .txt .md .csv .json .xml .log .html .htm plus the code list.
 
-`extract_content(file_path) -> (full_content, preview)` L78–212, dispatch order:
-1. `TEXT_EXTENSIONS` → `_get_text_from_file` L46–66 (bounded prefix read, strips
+`extract_content(file_path) -> (full_content, preview)` L78–229, dispatch order:
+1. `.html/.htm/.xml` → BeautifulSoup with `html.parser`, `script`/`style`
+   decomposed, whitespace collapsed (L90–115). Dispatched FIRST because these
+   suffixes are also in `TEXT_EXTENSIONS`; the old order let that branch catch
+   them first and index raw tag soup (F3 fix, 2026-11-19). If bs4 is absent or
+   stripping would empty the text, falls back to the raw text — a
+   markup-only file (e.g. attribute-heavy `.xml`) stays searchable.
+2. `TEXT_EXTENSIONS` → `_get_text_from_file` L46–66 (bounded prefix read, strips
    UTF-8 BOM, `decode('utf-8', errors='replace')`, truncate at `MAX_CONTENT_CHARS`
    with `"\n\n[Content truncated - file too large]"`).
-2. `.pdf` → PyPDF2, `page.extract_text()` joined by `\n` (L93–105).
-3. `.docx` → python-docx paragraphs (L108–116).
-4. `.xlsx` → openpyxl `read_only=True`, tab-joined rows, blocks `Sheet: <name>` (L119–134).
-5. `.pptx` → python-pptx shapes, blocks `Slide N:` (L137–152).
-6. archives `.zip/.tar/.gz/.7z/.rar` L155–164 — full-suffix `.tar.gz` handled;
+3. `.pdf` → PyPDF2, `page.extract_text()` joined by `\n` (L126–139).
+4. `.docx` → python-docx paragraphs (L141–150).
+5. `.xlsx` → openpyxl `read_only=True`, tab-joined rows, blocks `Sheet: <name>` (L152–168).
+6. `.pptx` → python-pptx shapes, blocks `Slide N:` (L170–186).
+7. archives `.zip/.tar/.gz/.7z/.rar` L187–198 — full-suffix `.tar.gz` handled;
    plain `.gz` intentionally skipped; `.rar` falls through (metadata only);
-   others → `extract_archive_content` L214–311:
+   others → `extract_archive_content` L231–328:
    `member_text` keeps only `ARCHIVE_MEMBER_EXTS` members, reads 4096 B each, emits
    `"{name}:\n" + decoded[:1000]`; zip via `infolist()` capped 50; tar via
    `tarfile.open`; 7z via optional `py7zr` (`ImportError` → None,None) reading at
    most 50 listed entries (deliberate — `readall()` would decompress everything).
-7. `.eml` → stdlib `email`, `msg.walk()` keeping text/plain & text/html (L167–193).
-8. `.html/.htm/.xml` → BeautifulSoup with `script`/`style` decomposed (L196–209) —
-   **unreachable**: branch 1 catches them first.
-9. else `(None, None)`. Every branch `try/except → (None, None)`.
+8. `.eml` → stdlib `email`, `msg.walk()` keeping text/plain & text/html (L199–227).
+9. else `(None, None)`. Every branch `try/except → (None, None)` or (markup)
+   falls back to raw text; nothing raises.
 
 Preview: `_get_preview(content, 500)` L68–76 — whitespace-collapsed first 500 chars + `"..."`.
-`categorize_file` L313–320 (first set containing the lowercase suffix);
-`get_file_type_display` L322–338 → `"Category (ext)"` (or `"Category (no extension)"`) —
+`categorize_file` L330–337 (first set containing the lowercase suffix);
+`get_file_type_display` L339–355 → `"Category (ext)"` (or `"Category (no extension)"`) —
 this display string is what the sourcetype `content_regex` is matched against (see §4).
 
 ## 4. `ingestion.py` — `IngestionStore`

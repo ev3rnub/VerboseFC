@@ -9,8 +9,41 @@ import json
 import threading
 import time
 from datetime import datetime, timedelta
+from pathlib import Path
+
+try:
+    import tomllib  # 3.11+; used to read app settings
+except ModuleNotFoundError:  # pragma: no cover - only on < 3.11
+    tomllib = None
 
 from vpl_parser import VplError, add_time_range, parse_vpl, run_vpl
+
+# App-level settings (ours, not Streamlit's config.toml, which ignores and
+# warns about unknown keys). Shape: [scheduler] interval_seconds = 20
+APP_SETTINGS_PATH = Path(__file__).resolve().parent.parent / ".streamlit" / "app.toml"
+
+DEFAULT_SCHEDULER_INTERVAL = 20.0
+
+
+def load_scheduler_interval(config_path=None, default: float = DEFAULT_SCHEDULER_INTERVAL) -> float:
+    """Read [scheduler].interval_seconds from the app settings TOML.
+
+    Any problem (missing file, unparsable TOML, non-numeric or
+    non-positive value) falls back to `default` — a misconfigured cadence
+    must never take the scheduler down.
+    """
+    if tomllib is None:
+        return default
+    path = Path(config_path) if config_path else APP_SETTINGS_PATH
+    try:
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):  # ValueError catches TOMLDecodeError (its subclass)
+        return default
+    try:
+        value = float(data["scheduler"]["interval_seconds"])
+    except (KeyError, TypeError, ValueError):
+        return default
+    return value if value > 0 else default
 
 # Time-range labels shared with the Search tab picker.
 TIME_RANGES = [
@@ -179,7 +212,7 @@ class SavedSearchStore:
 class SchedulerThread(threading.Thread):
     """Daemon thread that fires due scheduled searches while the app is open."""
 
-    def __init__(self, store: SavedSearchStore, interval: float = 20.0):
+    def __init__(self, store: SavedSearchStore, interval: float = DEFAULT_SCHEDULER_INTERVAL):
         super().__init__(daemon=True, name='verbosefc-scheduler')
         self.store = store
         self.interval = interval
@@ -187,6 +220,9 @@ class SchedulerThread(threading.Thread):
         self.last_error = None   # last scheduler failure, shown in the Search tab
 
     def run(self):
+        # One interval wait per cycle (set by stop()); a second wait would
+        # quietly halve the cadence. The interval comes from
+        # [scheduler].interval_seconds in .streamlit/app.toml (20 s default).
         while not self._stop.is_set():
             try:
                 self.store.run_due()
@@ -195,7 +231,6 @@ class SchedulerThread(threading.Thread):
                 # Transient DB locks are expected and retried, but the failure
                 # is kept so the Search tab can say why nothing showed up.
                 self.last_error = f"{type(e).__name__}: {e}"
-            self._stop.wait(self.interval)
             self._stop.wait(self.interval)
 
     def stop(self):

@@ -1,0 +1,9 @@
+# verboseFC app settings (read by src/saved_searches.py, not by Streamlit).
+# Kept separate from config.toml on purpose: Streamlit ignores — and warns
+# about — unknown keys in its own config file.
+
+[scheduler]
+# How often (seconds) the in-app background scheduler fires due saved
+# searches while the app is open. Change + restart to apply; the cron/launchd
+# path (scheduled_runner.py) runs on its own schedule and ignores this.
+interval_seconds = 20

@@ -205,6 +205,19 @@ class IngestionStore:
         self._conn().commit()
         self.reindex_all()
 
+    def delete_sourcetype_by_name(self, name: str) -> int:
+        """Delete EVERY sourcetype rule with this name; return rows deleted.
+
+        ingest_sourcetypes has no unique constraint, so the same name can have
+        several rows — VPL `sourcetype rm <name>` must clear them all (the
+        first-row-only delete left duplicates active). Does NOT re-derive the
+        derived columns; the caller reindexes once per pipeline.
+        """
+        cur = self._conn().cursor()
+        cur.execute('DELETE FROM ingest_sourcetypes WHERE name = ?', (name,))
+        self._conn().commit()
+        return cur.rowcount
+
     def list_sourcetypes(self) -> List[Dict]:
         cur = self._conn().cursor()
         cur.execute('SELECT * FROM ingest_sourcetypes ORDER BY priority, id')
@@ -238,6 +251,18 @@ class IngestionStore:
         cur.execute('DELETE FROM ingest_fields WHERE id = ?', (field_id,))
         self._conn().commit()
         self.reindex_all()
+
+    def delete_field_by_name(self, name: str) -> int:
+        """Delete EVERY field-extraction rule with this name; return rows deleted.
+
+        Like delete_sourcetype_by_name: name-based removal clears all
+        duplicate rows (VPL `extract rm <name>`); does NOT re-derive
+        extracted_json — the caller reindexes once per pipeline.
+        """
+        cur = self._conn().cursor()
+        cur.execute('DELETE FROM ingest_fields WHERE name = ?', (name,))
+        self._conn().commit()
+        return cur.rowcount
 
     def list_fields(self) -> List[Dict]:
         cur = self._conn().cursor()
