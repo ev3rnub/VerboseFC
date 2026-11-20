@@ -5,8 +5,9 @@ import tempfile
 import time
 
 from db import SearchDatabase
-from vpl_parser import (VplError, add_time_range, parse_vpl, run_vpl,
-                        vpl_count, vpl_field_counts, vpl_timeline)
+from vpl_parser import (SearchStage, VplError, WhereStage, add_time_range,
+                       parse_vpl, run_vpl, vpl_count, vpl_field_counts,
+                       vpl_timeline)
 
 NOW = time.time()
 
@@ -322,6 +323,44 @@ def main():
     assert 'F1' not in g, g                       # prefix pair split by its size gap
     assert run('duplicates fast 1').total == 1     # N caps the group count
     print("23. dedupe scope / alias / fast-mode ok")
+
+    # 20. tag: not at column 0 must keep the terms on both sides (F11 follow-up).
+    # Match.end() is an absolute index. `i += m.end()` swallows the tail:
+    # `milk tag:inbox quarterly` became FTS `milk terly`, and
+    # `quarterly tag:"work" report` dropped `report`.
+    def _fts(q):
+        return [s.match for s in parse_vpl(q) if isinstance(s, SearchStage)]
+
+    def _tag_params(q):
+        return [p for s in parse_vpl(q) if isinstance(s, WhereStage) for p in s.params]
+
+    bare = 'search milk tag:inbox quarterly'
+    quoted = 'search quarterly tag:"work" report'
+    assert _fts(bare) == ['milk quarterly'], _fts(bare)
+    assert _tag_params(bare) == ['inbox'], _tag_params(bare)
+    assert _fts(quoted) == ['quarterly report'], _fts(quoted)
+    assert _tag_params(quoted) == ['work'], _tag_params(quoted)
+
+    def add(name, content, tag):
+        fid = db.insert_file(dict(
+            name=name, full_path=f'/r/notes/{name}', size_bytes=128,
+            size_human='128 B', md5=name, sha256=name.upper(), extension='.txt',
+            file_type='text/plain', file_category='text',
+            created_at_epoch=NOW, modified_at_epoch=NOW,
+            content=content, content_preview=content[:40]))
+        if tag:
+            assert db.add_tag(fid, tag)
+        return fid
+
+    add('span.txt', 'buy milk then quarterly leftovers', 'inbox')
+    add('terly.txt', 'milk terly', 'inbox')          # the eaten-tail token
+    add('naked.txt', 'buy milk then quarterly leftovers', None)
+    add('qonly.txt', 'quarterly revenue only', 'work')
+    add('final.txt', 'quarterly report final', 'work')
+    add('naked-report.txt', 'quarterly report naked', None)
+    assert names(run(bare)) == ['span.txt'], names(run(bare))
+    assert names(run(quoted)) == ['final.txt'], names(run(quoted))
+    print("20. tag: mid-stage keeps both sides ok")
 
     for bad, why in [
         ('frobnicate x', 'unknown command'),

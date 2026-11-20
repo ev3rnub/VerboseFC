@@ -295,7 +295,9 @@ def _extract_tag_filters(terms: str) -> Tuple[str, List[str]]:
             if val:
                 tags.append(val)
             out.append(' ')
-            i += m.end()
+            # Match.end() is an index into `terms`, not a length from `i`.
+            # `i += m.end()` skips the terms after a tag: that did not start at 0.
+            i = m.end()
             continue
         out.append(ch)
         i += 1

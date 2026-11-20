@@ -15,13 +15,17 @@ first stage must be a primary command (`search`, `where`, `stats`, `sourcetypes`
 `fieldsummary`, `dedupe`, `bucket`, `timechart`, `index …`, or a config
 command). `tag:"x"` / `tag:x` pairs are scrubbed out of any search stage by
 `_extract_tag_filters` (quote-aware) and re-entered as tag filters, so the
-query bar accepts `tag:urgent coffee`. Window stages `head N` / `tail N` slice
-the ordered result (tail = LAST n rows); `top N [field]` is pure sugar — the
-parser expands it to `sort -<field> | head N` (default field `size`; unknown
-fields raise, so `top 5 name` works, `top 5 color` does not). Composition
-guards live in `parse_vpl`: two report stages, two window stages, or `sort`/
-`top` after a report stage raise `VplError` instead of silently half-applying
-(a lone `head`/`tail` after a report DOES slice its rows).
+query bar accepts `tag:urgent coffee`. The scan cursor is assigned
+`i = m.end()` — `Match.end()` is an absolute index, not a length from the
+cursor — so terms on both sides of the pair stay in the FTS text
+(`milk tag:inbox quarterly` keeps `milk` and `quarterly`). Window stages
+`head N` / `tail N` slice the ordered result (tail = LAST n rows); `top N
+[field]` is pure sugar — the parser expands it to `sort -<field> | head N`
+(default field `size`; unknown fields raise, so `top 5 name` works, `top 5
+color` does not). Composition guards live in `parse_vpl`: two report stages,
+two window stages, or `sort`/`top` after a report stage raise `VplError`
+instead of silently half-applying (a lone `head`/`tail` after a report DOES
+slice its rows).
 
 ### Errors
 `VplError(ValueError)` L46 — raised for *every* parse/translation failure with a
