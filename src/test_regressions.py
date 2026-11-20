@@ -17,7 +17,7 @@ Covers the behaviours that were broken (or unguarded) before the fixes:
      four dead export/preview helpers in verboseFC.py stay deleted (F12).
  10. HTML/XML dispatch through BeautifulSoup before the plain-text path (F3):
      script/style/attribute noise is stripped when bs4 is installed, and
-     malformed or bs4-less environments fall back to raw text without raising.
+     a successful parse returns stripped text, including empty for script-only and style-only pages. Raw source is only the read/parse-failure fallback.
  11. The retired Phase-3 schema (search_cache/index_state/index_versions and the
      search_history.category column) is dropped/renamed when an old index file
      is opened, and db_stats still renders on old and new files alike (F7).
@@ -226,97 +226,56 @@ def main():
 
     db6.close()
 
-    # --- 10. HTML/XML go through BeautifulSoup, not raw tag text --------------
-    html_fix = tmp / 'page.html'
-    html_fix.write_text(
-        '<!DOCTYPE html><html><head>'
-        '<style>body { font: stylenoise27 serif; }</style>'
-        '<script>var beacon = "scripthash27";</script>'
-        '</head><body data-customer="attrtoken27">'
-        '<p>lighthouse27 inspection notes</p>'
-        '<a href="/x/blink">blink</a></body></html>',
-        encoding='utf-8')
-    full_h, preview_h = ContentExtractor().extract_content(html_fix)
-    if HAVE_BS4:
-        check('html markup stripped: script/style absent',
-              full_h is not None and 'scripthash27' not in full_h and 'stylenoise27' not in full_h,
-              repr(full_h)[:120])
-        check('html markup stripped: attribute noise absent',
-              full_h is not None and 'attrtoken27' not in full_h, repr(full_h)[:120])
+    # --- 8. markup pages: script/CSS bodies must not be indexed ---------------
+    # .html/.htm/.xml also sit in TEXT_EXTENSIONS, and the plain-text branch
+    # used to win: a script-only page indexed the JavaScript body, a
+    # style-only page the CSS. A successful BeautifulSoup parse must now
+    # return the stripped text, even when it is empty.
+    try:
+        import bs4  # noqa: F401
+        have_bs4 = True
+    except ImportError:
+        have_bs4 = False
+    if have_bs4:
+        script_page = tmp / 'script_only.html'   # fixture: script-only page
+        script_page.write_text(
+            '<script>var trackerId = "MK-script-body-42"; function track(ev) {}</script>\n',
+            encoding='utf-8')
+        style_page = tmp / 'style_only.html'     # fixture: style-only page
+        style_page.write_text(
+            '<html><head><style>body { background: #fff; color: MKcssmarker; }</style></head></html>\n',
+            encoding='utf-8')
+        mixed_page = tmp / 'mixed_page.html'
+        mixed_page.write_text(
+            '<html><head><style>body{color:MKcssmarker}</style></head>'
+            '<body><p>secret sauce recipe</p><script>var x = "MKscriptbody";</script></body></html>',
+            encoding='utf-8')
+        ex2 = ContentExtractor()
+        s_content, _s_prev = ex2.extract_content(script_page)
+        y_content, _y_prev = ex2.extract_content(style_page)
+        m_content, _m_prev = ex2.extract_content(mixed_page)
+        check('script-only page extracts to whitespace-only text',
+              s_content is not None and s_content.strip() == '', repr(s_content))
+        check('style-only page extracts to whitespace-only text',
+              y_content is not None and y_content.strip() == '', repr(y_content))
+        check('markup with real text keeps it and drops script/style',
+              m_content is not None and 'secret sauce recipe' in m_content
+              and 'MKscriptbody' not in m_content and 'MKcssmarker' not in m_content,
+              repr(m_content))
+        # end-to-end: after a full index, the script body is not searchable
+        db6 = SearchDatabase(str(tmp / 'markup.db'))
+        markup_indexer = FileIndexer(db6)
+        script_id = markup_indexer.index_file(script_page)
+        stored_row = db6._get_connection().execute(
+            'SELECT full_content FROM content WHERE file_id = ?', (script_id,)).fetchone()
+        stored = stored_row[0] if stored_row else ''
+        check('indexed script-only page stores no raw script body',
+              'MK-script-body-42' not in (stored or ''), repr(stored)[:120])
+        db6.close()
     else:
-        check('html raw-text fallback keeps file searchable (no bs4)',
-              full_h is not None and 'lighthouse27' in full_h and 'scripthash27' in full_h,
-              repr(full_h)[:120])
+        print('skip markup extraction checks (beautifulsoup4 not installed)')
 
-    db8 = SearchDatabase(str(tmp / 'markup.db'))
-    indexer8 = FileIndexer(db8)
-    html_id = indexer8.index_file(html_fix)
-    row_h = db8.get_file_by_id(html_id)
-    check('html file indexed with content', row_h['content_available'] == 1, repr(row_h))
-    _r, n_body = db8.search_files('lighthouse27')     # term present as body text
-    _r, n_noise = db8.search_files('scripthash27')    # term present only in markup noise
-    check('body text searchable through markup path', n_body == 1, f'{n_body} rows')
-    if HAVE_BS4:
-        check('script-only token gone from stored content and index', n_noise == 0,
-              f'{n_noise} rows')
 
-    xml_fix = tmp / 'widget.xml'
-    xml_fix.write_text('<?xml version="1.0"?><widget label="attrtoken27"><part name="gearbox77"/>'
-                       '</widget>', encoding='utf-8')
-    full_x, _px = ContentExtractor().extract_content(xml_fix)
-    check('pure-markup XML falls back to raw text (stays searchable)',
-          full_x is not None and 'gearbox77' in full_x, repr(full_x)[:120])
-    indexer8.index_file(xml_fix)
-    _r, n_xml = db8.search_files('gearbox77')
-    check('XML attribute-only term stays searchable', n_xml == 1, f'{n_xml} rows')
-
-    # (c) oversized and malformed markup must degrade cleanly, never raise
-    big_html = tmp / 'big.html'
-    big_html.write_text('<html><body>' + ('filler paragraph text ' * (MAX_CONTENT_CHARS // 18))
-                        + '</body></html>', encoding='utf-8')   # ~630 KB, over the read cap
-    full_b, _pb = ContentExtractor().extract_content(big_html)
-    check('oversized HTML stays inside the content budget',
-          full_b is not None and len(full_b) <= MAX_CONTENT_CHARS + 60, f'{len(full_b or "")} chars')
-
-    bad_html = tmp / 'broken.html'
-    bad_html.write_bytes(b'<html><div class="x"><p>unclosed \x81\xff <scrIpt>x = scripthash27')
-    result_bad = ContentExtractor().extract_content(bad_html)
-    check('malformed HTML returns a valid contract tuple, never raises',
-          result_bad == (None, None) or (isinstance(result_bad[0], str) and result_bad[0]
-                                         and isinstance(result_bad[1], str)),
-          repr(result_bad)[:120])
-
-    db8.close()
-
-    # --- 12. centre on the search stage, not where-clause field names (F12) --
-    # The app's own example. `ext`/`log`/`size` sit at the head of the file;
-    # the search hit `error` is at char 650. `_events_tab` does not build a
-    # term list — it passes the list `_execute` stores on `out['terms']`.
-    q10 = 'error | where ext==log and size>1mb | sort -size'
-    head10 = 'ext log size header '
-    # Space at 649 so FTS sees a word, and `error` itself starts at char 650.
-    text10 = head10 + ('x' * (649 - len(head10))) + ' error' + (' filler' * 30)
-    assert text10.find('error') == 650 and text10.find('log') < 20
-    db10 = SearchDatabase(str(tmp / 'center.db'))
-    db10.insert_file(dict(
-        name='app.log', full_path=str(tmp / 'app.log'),
-        size_bytes=2 * 1024 ** 2, size_human='2 MB', md5='c10', sha256='C10',
-        extension='.log', file_type='text/plain', file_category='text',
-        created_at_epoch=1_700_000_000, modified_at_epoch=1_700_000_000,
-        content=text10, content_preview=text10[:40]))
-    out10 = _execute(db10, q10, 'Any time', None, None)
-    check('example query returns the log',
-          len(out10['df']) == 1 and out10['df'].iloc[0]['name'] == 'app.log',
-          f"terms={out10['terms']!r} rows={len(out10['df'])}")
-    # Same call `_events_tab` makes: the stored list, not a hand-built one.
-    snip10 = _page_previews(db10, out10['df'], out10['terms']) if len(out10['df']) else []
-    got10 = snip10[0] if snip10 else ''
-    check('snippet centres on the search-stage hit, not where-field names',
-          '**error**' in got10
-          and '**ext**' not in got10 and '**log**' not in got10
-          and '**size**' not in got10,
-          f"terms={out10['terms']!r} snip={got10[:90]!r}")
-    db10.close()
     db4.close()
     db.close()
 

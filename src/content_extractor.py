@@ -74,7 +74,31 @@ class ContentExtractor:
         if len(content) <= max_length:
             return content
         return content[:max_length] + "..."
-    
+
+    def _extract_markup_text(self, file_path: Path) -> Optional[Tuple[str, str]]:
+        """Reduce HTML/XML markup to visible text, or None if parsing fails.
+
+        A successful parse returns (text, preview) even when the markup
+        leaves no visible text: a script-only page extracts to "" instead of
+        indexing the JavaScript body, a style-only page instead of the CSS.
+        Returning ("", "") is the point -- the caller must NOT fall back to
+        the raw source after a parse that merely produced nothing.
+        """
+        content = self._get_text_from_file(file_path)
+        if content is None:
+            return None
+        try:
+            from bs4 import BeautifulSoup
+            soup = BeautifulSoup(content, 'html.parser')
+            # Remove script and style elements
+            for script in soup(['script', 'style']):
+                script.decompose()
+            text = soup.get_text()
+            text = re.sub(r'\s+', ' ', text).strip()
+            return text, self._get_preview(text)
+        except Exception:
+            return None
+
     def extract_content(self, file_path: Path) -> Tuple[Optional[str], Optional[str]]:
         """
         Extract text content and preview from a file.
@@ -82,38 +106,15 @@ class ContentExtractor:
         """
         ext = file_path.suffix.lower()
 
-        # HTML/XML markup - strip tags (and script/style) with BeautifulSoup
-        # BEFORE the plain-text path sees them. These suffixes are also in
-        # TEXT_EXTENSIONS, and that branch used to be dispatched first, so
-        # markup files were indexed as raw tag soup and this branch was
-        # unreachable.
-        if ext in ('.html', '.htm', '.xml'):
-            content = self._get_text_from_file(file_path)
-            if not content:
-                return None, None
-            text = None
-            try:
-                import warnings
-                import bs4
-                with warnings.catch_warnings():
-                    # html.parser on real XML emits XMLParsedAsHTMLWarning;
-                    # it would print once per indexed .xml file.
-                    _warn = getattr(bs4, 'XMLParsedAsHTMLWarning', None)
-                    if _warn is not None:
-                        warnings.simplefilter('ignore', _warn)
-                    soup = bs4.BeautifulSoup(content, 'html.parser')
-                    # Remove script and style elements
-                    for script in soup(['script', 'style']):
-                        script.decompose()
-                    text = re.sub(r'\s+', ' ', soup.get_text()).strip()
-            except Exception:
-                text = None
-            if text:
-                return text, self._get_preview(text)
-            # BeautifulSoup is missing or reduced the file to nothing (all
-            # text lived in markup): fall back to raw text so the file
-            # stays searchable instead of silently becoming unsearchable.
-            return content, self._get_preview(content)
+        # HTML/XML files - BeautifulSoup runs BEFORE the plain-text read:
+        # these suffixes are also in TEXT_EXTENSIONS, so the text path used
+        # to swallow them first and index the raw source (script bodies and
+        # CSS included). A successful parse now always returns the stripped
+        # text; only a read/parse failure falls through to the raw read.
+        if ext in {'.html', '.htm', '.xml'}:
+            parsed = self._extract_markup_text(file_path)
+            if parsed is not None:
+                return parsed
 
         # Text files - read directly
         if ext in self.TEXT_EXTENSIONS:
