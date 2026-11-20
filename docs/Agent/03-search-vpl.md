@@ -8,8 +8,11 @@ The Search tab routes **every** query through this module (`search_page._to_pipe
 prefixes bare keywords with `search `). Grammar overview: stages separated by `|`,
 first stage must be a primary command (`search`, `where`, `stats`, `sourcetypes`,
 `fieldsummary`, `index …`, or a config command). `tag:"x"` / `tag:x` pairs are
-scrubbed out of any search stage by `_extract_tag_filters` (quote-aware) and
-re-entered as tag filters, so the query bar accepts `tag:urgent coffee`.
+scrubbed out of any search stage by `_extract_tag_filters` (quote-aware). The scan
+cursor is assigned `i = m.end()` — `Match.end()` is an absolute index, not a
+length from the cursor — so terms on both sides of the pair stay in the FTS
+text (`milk tag:inbox quarterly` keeps `milk` and `quarterly`). The values are
+re-entered as tag filters.
 
 ### Errors
 `VplError(ValueError)` L38 — raised for *every* parse/translation failure with a
