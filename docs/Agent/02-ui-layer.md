@@ -224,9 +224,10 @@ Constants: `VPL_STARTS` L28 (prefixes that mean "already a pipeline");
   `stages = add_time_range(parse_vpl(_to_pipeline(query), db), lo, hi)`.
   `_base_stages` L190 filters to `SearchStage|WhereStage` — used for counts,
   timeline, field counts, stats. `_highlight_terms` L54: words `[A-Za-z0-9']{3,}`
-  minus VPL commands/stopwords → `search_out['terms']`, which F12's
-  `_match_snippet` bolds (one combined `re.sub` pass) inside the ±50-char
-  match-centred preview window.
+  from the search stage only (text before the first unquoted `|`), minus VPL
+  commands/stopwords → `search_out['terms']`. F12's `_match_snippet` centres
+  on and bolds that list inside the ±50-char window. Where-clause field names
+  are not in the list, so they cannot pull the window off the search hit.
 - `_field_sidebar` L212: per `SELECTED_FIELDS`, `vpl_field_counts(db, stages, field,
   limit=10)` → buttons `"{value}  {n}"` (keys `drill_{field}_{value}`) whose callback
   `_append_to_query` (L195) appends ` | where {field}=="{value}"` and sets `_q_hit`.

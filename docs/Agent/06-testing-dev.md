@@ -76,8 +76,9 @@ intended-to-survive behavior (regression-tested where noted).
 - `verboseFC.py`: `export_results_csv`/`export_results_json` and
   `show_pdf_preview`/`show_file_preview` — deleted in F12 (never called). The
   events tab's inline `str(prev)[:600]` + per-term `re.sub` dump is gone too:
-  previews now go through `search_page._page_previews`/`_match_snippet`, and
-  CSV/JSON exports through `_export_payloads` into `st.download_button`.
+  previews now go through `search_page._page_previews`/`_match_snippet`, centred
+  on the search-stage term list `_execute` stores (not where-clause field names),
+  and CSV/JSON exports through `_export_payloads` into `st.download_button`.
 - `AsyncIndexer.cancel_indexing` (cancelled a never-assigned attribute) and the
   unused `scan_runner.FULL/FAST/NONE` constants were deleted in F2.
 - `index_state` / `index_versions` / `search_cache` tables: created and cleared

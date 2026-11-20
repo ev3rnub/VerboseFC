@@ -52,7 +52,27 @@ def _to_pipeline(q: str) -> str:
 
 
 def _highlight_terms(q: str):
-    """Words worth bolding in previews (skip commands and stopwords)."""
+    """Words worth bolding in previews (skip commands and stopwords).
+
+    Only the search stage is tokenized: the text before the first unquoted
+    pipe. Where-clause field names (`ext`, `log`, `size`) are not content
+    hits. If they lead this list, the events snippet centres on whichever
+    of them appears first in the file and never reaches the search term.
+    """
+    stage, quote = [], None
+    for ch in q:
+        if quote:
+            stage.append(ch)
+            if ch == quote:
+                quote = None
+        elif ch in '"\'':
+            quote = ch
+            stage.append(ch)
+        elif ch == '|':
+            break
+        else:
+            stage.append(ch)
+    q = ''.join(stage)
     skip = set(VPL_STARTS) | {'and', 'or', 'not', 'by', 'as', 'count', 'sum',
                               'avg', 'min', 'max', 'contains', 'head', 'fields',
                               'stats', 'sort', 'where', 'search', 'list',
