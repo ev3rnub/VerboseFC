@@ -21,6 +21,9 @@ Covers the behaviours that were broken (or unguarded) before the fixes:
  11. The retired Phase-3 schema (search_cache/index_state/index_versions and the
      search_history.category column) is dropped/renamed when an old index file
      is opened, and db_stats still renders on old and new files alike (F7).
+ 12. The events-tab snippet centres on search-stage terms only. The term list
+     is the one `_execute` stores (`out['terms']`), not a hand-built list, so
+     a `where` field name cannot pull the window off a later search hit.
 """
 
 import csv
@@ -179,7 +182,7 @@ def main():
           repr(sorted(metas[0])) if metas else 'no rows')
 
     # --- 8. match-centred previews (F12) --------------------------------------
-    from search_page import _export_payloads, _match_snippet, _page_previews
+    from search_page import _execute, _export_payloads, _match_snippet, _page_previews
     from vpl_parser import parse_vpl, run_vpl
 
     text8 = 'a' * 200 + ' needle here' + 'b' * 300
@@ -285,6 +288,35 @@ def main():
 
     db8.close()
 
+    # --- 12. centre on the search stage, not where-clause field names (F12) --
+    # The app's own example. `ext`/`log`/`size` sit at the head of the file;
+    # the search hit `error` is at char 650. `_events_tab` does not build a
+    # term list — it passes the list `_execute` stores on `out['terms']`.
+    q10 = 'error | where ext==log and size>1mb | sort -size'
+    head10 = 'ext log size header '
+    # Space at 649 so FTS sees a word, and `error` itself starts at char 650.
+    text10 = head10 + ('x' * (649 - len(head10))) + ' error' + (' filler' * 30)
+    assert text10.find('error') == 650 and text10.find('log') < 20
+    db10 = SearchDatabase(str(tmp / 'center.db'))
+    db10.insert_file(dict(
+        name='app.log', full_path=str(tmp / 'app.log'),
+        size_bytes=2 * 1024 ** 2, size_human='2 MB', md5='c10', sha256='C10',
+        extension='.log', file_type='text/plain', file_category='text',
+        created_at_epoch=1_700_000_000, modified_at_epoch=1_700_000_000,
+        content=text10, content_preview=text10[:40]))
+    out10 = _execute(db10, q10, 'Any time', None, None)
+    check('example query returns the log',
+          len(out10['df']) == 1 and out10['df'].iloc[0]['name'] == 'app.log',
+          f"terms={out10['terms']!r} rows={len(out10['df'])}")
+    # Same call `_events_tab` makes: the stored list, not a hand-built one.
+    snip10 = _page_previews(db10, out10['df'], out10['terms']) if len(out10['df']) else []
+    got10 = snip10[0] if snip10 else ''
+    check('snippet centres on the search-stage hit, not where-field names',
+          '**error**' in got10
+          and '**ext**' not in got10 and '**log**' not in got10
+          and '**size**' not in got10,
+          f"terms={out10['terms']!r} snip={got10[:90]!r}")
+    db10.close()
     db4.close()
     db.close()
 
