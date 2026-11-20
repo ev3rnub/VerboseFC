@@ -362,6 +362,35 @@ def main():
     else:
         print('skip markup extraction checks (beautifulsoup4 not installed)')
 
+    # --- 12. centre on the search stage, not where-clause field names (F12) --
+    # The app's own example. `ext`/`log`/`size` sit at the head of the file;
+    # the search hit `error` is at char 650. `_events_tab` passes the list
+    # `_execute` stores on `out['terms']`.
+    from search_page import _execute, _page_previews
+    q12 = 'error | where ext==log and size>1mb | sort -size'
+    head12 = 'ext log size header '
+    text12 = head12 + ('x' * (649 - len(head12))) + ' error' + (' filler' * 30)
+    assert text12.find('error') == 650 and text12.find('log') < 20
+    db12 = SearchDatabase(str(tmp / 'center.db'))
+    db12.insert_file(dict(
+        name='app.log', full_path=str(tmp / 'app.log'),
+        size_bytes=2 * 1024 ** 2, size_human='2 MB', md5='c12', sha256='C12',
+        extension='.log', file_type='text/plain', file_category='text',
+        created_at_epoch=1_700_000_000, modified_at_epoch=1_700_000_000,
+        content=text12, content_preview=text12[:40]))
+    out12 = _execute(db12, q12, 'Any time', None, None)
+    check('example query returns the log',
+          len(out12['df']) == 1 and out12['df'].iloc[0]['name'] == 'app.log',
+          f"terms={out12['terms']!r} rows={len(out12['df'])}")
+    snip12 = _page_previews(db12, out12['df'], out12['terms']) if len(out12['df']) else []
+    got12 = snip12[0] if snip12 else ''
+    check('snippet centres on the search-stage hit, not where-field names',
+          '**error**' in got12
+          and '**ext**' not in got12 and '**log**' not in got12
+          and '**size**' not in got12,
+          f"terms={out12['terms']!r} snip={got12[:90]!r}")
+    db12.close()
+
     # --- 13. read_query refuses WITH-prefixed writes (F15) -------------------
     check_read_only(tmp)
 
