@@ -15,6 +15,11 @@ Guards the dead-path fixes in search_engine.py:
      previously nothing called add_popular_term, so the table stayed empty.
   5. A failing suggestions source is logged (with traceback) instead of
      hidden by `except: pass`, and the prefix lookup degrades gracefully.
+  6. Prefix lookup filters in SQL (LIKE 'prefix%' before the count-ordered
+     LIMIT): a term outside the global top-10 by count still comes back.
+  7. The VPL search path (search_page._execute — the product's real search
+     entry) records the typed search terms; no longer only search(), which
+     is test-only. Where-clause field names never reach the table.
 """
 
 import logging
@@ -22,9 +27,11 @@ import sys
 import tempfile
 from pathlib import Path
 
+import search_page
 import search_engine
 from db import SearchDatabase
 from search_engine import SearchEngine
+from ux_enhancements import SearchSuggestions
 
 FAILURES = []
 
@@ -134,6 +141,45 @@ def main():
           any('popular-term' in m and exc is not None for m, exc in msgs), repr(msgs))
     db5.close()
     db1.close()
+
+    # --- 7. SQL-filtered prefix lookup: terms outside the global top-10 -----
+    db6 = SearchDatabase(str(tmp / 'prefix.db'))
+    engine6 = SearchEngine(db6)
+    mgr6 = engine6.suggestions_manager()
+    for filler in ('apple', 'banana', 'cherry', 'date', 'elder', 'fig',
+                   'grape', 'honey', 'igloo', 'lemon', 'melon'):
+        mgr6.add_popular_term(filler)
+        mgr6.add_popular_term(filler)  # count 2 each -> fills the global top-10
+    mgr6.add_popular_term('kettleware')  # count 1 -> ranks below all fillers
+    top10 = {t['term'] for t in mgr6.get_popular_terms(10)}
+    check('fixture keeps kettleware out of the global top-10',
+          'kettleware' not in top10, repr(sorted(top10)))
+    sugg = engine6.get_search_suggestions_for_prefix('kettle')
+    check('out-of-top-10 term found by SQL prefix filter',
+          any(s['text'] == 'kettleware' and s['type'] == 'popular' for s in sugg),
+          repr(sugg))
+    db6.close()
+
+    # --- 8. the VPL search path (Search tab) records the typed search terms --
+    db7 = SearchDatabase(str(tmp / 'tab.db'))
+    seed_file(db7, 'kettle_notes.md', str(tmp / 'kettle_notes.md'),
+              'project kettle budget summary')
+
+    def counted_terms(db):
+        return {t['term']: t['count']
+                for t in SearchSuggestions(db).get_popular_terms(10)}
+
+    search_page._execute(db7, 'search kettle kettle', 'All time', None, None)
+    c = counted_terms(db7)
+    check('VPL search records typed terms (deduped per query)',
+          c.get('kettle') == 1, repr(c))
+    search_page._execute(db7, 'search error | where ext==md and type==code',
+                         'All time', None, None)
+    c = counted_terms(db7)
+    check('where-clause fields/operators are not recorded as terms',
+          c.get('error') == 1 and 'where' not in c and 'ext' not in c
+          and 'md' not in c and 'code' not in c, repr(c))
+    db7.close()
 
     print()
     if FAILURES:

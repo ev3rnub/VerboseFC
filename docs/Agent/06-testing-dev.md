@@ -85,18 +85,19 @@ intended-to-survive behavior (regression-tested where noted).
 
 ### Dead / unreachable code (candidates for cleanup, harmless today)
 - ~~`content_extractor.py`: BeautifulSoup branch for `.html/.htm/.xml`~~ —
-  FIXED 2026-11-19 (F3): the BS4 branch now dispatches before `TEXT_EXTENSIONS`
-  (first branch in `extract_content`), with a raw-text fallback when bs4 is
-  missing or stripping would empty the content.
+  FIXED 2026-11-19 (F3): markup suffixes dispatch before `TEXT_EXTENSIONS`.
+  A successful parse returns the stripped text, including empty; raw source
+  is only the read/parse-failure fallback.
 - `search_engine.py`: retired (F2) — the whole NL keyword path was deleted:
   `parse_query`/`build_fts_query`/`build_metadata_filter`, fuzzy matching,
   proximity `NEAR()` handling, the metadata-only fallback (`search_files_by_metadata`
   removed from `db.py` too) and the nested `SavedSearches` class (its
   `saved_searches` table name-collided with `saved_searches.py`'s). `search()`
-  is now a plain whole-word FTS MATCH whose keyword counting is guarded by
-  `test_ux.py`. The F1 fix stands: `suggestions_manager()` +
-  `get_keyword_suggestions()` and the dynamic suggestion paths stay
-  reachable, failures logged not swallowed.
+  is now a plain whole-word FTS MATCH. The F1 rename stands
+  (`suggestions_manager()` + `get_keyword_suggestions()`). Since t_3e896ff8
+  the popular-terms branch filters in SQL (`get_popular_terms_by_prefix`)
+  and the VPL path (`search_page._execute` → `_count_search_terms`) records
+  typed search terms. `search()` itself stays test-only.
 - `verboseFC.py`: `export_results_csv`/`export_results_json` and
   `show_pdf_preview`/`show_file_preview` — deleted in F12 (never called). The
   events tab's inline `str(prev)[:600]` + per-term `re.sub` dump is gone too:

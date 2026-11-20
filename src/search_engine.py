@@ -229,18 +229,17 @@ class SearchEngine:
         except Exception:
             logger.warning('search-history suggestions failed for %r', prefix,
                            exc_info=True)
-
-        # Get from popular queries (counted per search by search() itself)
+        # Popular terms: the Search tab's VPL path and search() both call
+        # add_popular_term. The prefix is filtered in SQL before LIMIT, so a
+        # term outside the global top-10 is still found.
         try:
             sugg_mgr = self.suggestions_manager()
-            popular = sugg_mgr.get_popular_terms(10)
-            for item in popular:
-                if item['term'].lower().startswith(prefix_lower):
-                    suggestions.append({
-                        'text': item['term'],
-                        'type': 'popular',
-                        'category': item['category']
-                    })
+            popular = sugg_mgr.get_popular_terms_by_prefix(prefix, 10)
+            suggestions.extend({
+                'text': row['term'],
+                'type': 'popular',
+                'category': row['category']
+            } for row in popular)
         except Exception:
             logger.warning('popular-term suggestions failed for %r', prefix,
                            exc_info=True)
