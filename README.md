@@ -2,6 +2,8 @@
 
 A local file discovery, indexing, and search tool with a [Streamlit](https://streamlit.io) web UI. Point it at a folder and it will scan the files, compute hashes to find duplicates, extract text content, build a SQLite full-text index, and let you search everything by name, content, or metadata.
 
+NOTE: This app was developed using a local Qwen3.8-Flash-Next-8bit on a MacBook Pro M3 Max.
+
 ## Features
 
 **Scan controls**
