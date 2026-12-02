@@ -19,7 +19,7 @@ commands in the Search tab (`index add …`, `sourcetype add …`,
 import pandas as pd
 import streamlit as st
 
-from ingestion import DEFAULT_INDEX, IngestionError, IngestionStore
+from ingestion import DEFAULT_INDEX, IngestionError, IngestionStore, test_regex_matches
 
 
 def _apply(store: IngestionStore):
@@ -34,6 +34,9 @@ def _apply(store: IngestionStore):
 
     try:
         stats = store.reindex_all(progress=_progress)
+    except IngestionError as exc:
+        _err(exc)
+        return
     finally:
         bar.empty()
     st.session_state['ingest_msg'] = (
@@ -224,28 +227,13 @@ def _fields_page(db, store: IngestionStore):
 
 
 def _test_regex(db, pattern: str):
-    import re as _re
-    if not pattern.strip():
-        st.session_state['ingest_msg'] = "❌ test: enter a regex first"
-        st.rerun()
+    st.session_state.pop('ingest_test_hits', None)
     try:
-        rx = _re.compile(pattern)
-    except _re.error as e:
-        st.session_state['ingest_msg'] = f"❌ test: invalid regex — {e}"
+        hits = test_regex_matches(db, pattern)
+    except IngestionError as exc:
+        st.session_state['ingest_msg'] = f"❌ test: {exc}"
         st.rerun()
-    if rx.groups < 1:
-        st.session_state['ingest_msg'] = "❌ test: regex needs one capture group, e.g. (word)"
-        st.rerun()
-    rows = db.read_query('SELECT f.name, c.full_content FROM files f '
-                         'JOIN content c ON c.file_id = f.id LIMIT 2000')
-    hits = []
-    for r in rows:
-        m = rx.search(r['full_content'] or '')
-        if m:
-            hits.append({'file': r['name'], 'value': m.group(1),
-                         'context': (r['full_content'] or '')[max(0, m.start() - 30):m.end() + 30]})
-        if len(hits) >= 15:
-            break
+        return
     if hits:
         st.session_state['ingest_msg'] = f"✅ test: {len(hits)} match(es) shown"
         st.session_state['ingest_test_hits'] = hits

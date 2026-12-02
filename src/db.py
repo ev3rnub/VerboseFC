@@ -9,6 +9,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 import threading
+from safe_fs_integrity import secure_database_path
 
 
 def _auth_code(name: str, literal: int) -> int:
@@ -63,6 +64,8 @@ class SearchDatabase:
         It is a per-connection pragma, so the read-only side connections
         (db_stats) keep their own defaults.
         """
+        if self.db_path != ":memory:":
+            self.db_path = secure_database_path(self.db_path)
         conn = sqlite3.connect(self.db_path)
         conn.row_factory = sqlite3.Row
         conn.execute('PRAGMA foreign_keys=ON')
@@ -232,6 +235,18 @@ class SearchDatabase:
             )
         ''')
         
+        # Old digests lack coverage information: force a rescan before
+        # treating them as full-content matches.
+        with SearchDatabase._fts_migration_lock:
+            columns = {row[1] for row in cursor.execute('PRAGMA table_info(files)')}
+            for name, declaration in (
+                    ('hash_mode', "TEXT NOT NULL DEFAULT 'unknown'"),
+                    ('hash_limit_bytes', "INTEGER NOT NULL DEFAULT 0"),
+                    ('hash_signature', "TEXT NOT NULL DEFAULT ''")):
+                if name not in columns:
+                    cursor.execute(f'ALTER TABLE files ADD COLUMN {name} {declaration}')
+            conn.commit()
+
         # Create FTS5 virtual table for full-text search
         # Using 'porter' tokenizer for stemming and 'unicode61' for proper tokenization
         cursor.execute('''
@@ -337,6 +352,11 @@ class SearchDatabase:
         self._get_connection()  # same creation path (row_factory, pragmas, schema)
     
     def insert_file(self, file_data: Dict) -> int:
+        """Atomically replace metadata, hash provenance and searchable text."""
+        with self._get_connection():
+            return self._insert_file(file_data)
+
+    def _insert_file(self, file_data: Dict) -> int:
         """
         Insert or update a file record.
         Returns the file ID.
@@ -419,8 +439,15 @@ class SearchDatabase:
             ))
             file_id = cursor.lastrowid
         
-        # Handle FTS5 content
+        cursor.execute('''UPDATE files SET hash_mode=?, hash_limit_bytes=?,
+                          hash_signature=? WHERE id=?''',
+                       (file_data.get('hash_mode', 'unknown'),
+                        file_data.get('hash_limit_bytes', 0),
+                        file_data.get('hash_signature', ''), file_id))
+        # Replacement metadata and FTS text belong to the same transaction.
         content = file_data.get('content')
+        if not content:
+            cursor.execute('DELETE FROM content WHERE file_id = ?', (file_id,))
         if content:
             # Check if FTS5 record exists
             cursor.execute('SELECT file_id FROM content WHERE file_id = ?', (file_id,))
@@ -541,7 +568,8 @@ class SearchDatabase:
             SELECT id, name, full_path, size_bytes, size_human, md5, sha256,
                    extension, file_type, file_category, created_at, modified_at,
                    accessed_at, content_available, created_at_epoch,
-                   modified_at_epoch, accessed_at_epoch
+                   modified_at_epoch, accessed_at_epoch, hash_mode,
+                   hash_limit_bytes, hash_signature
             FROM files ORDER BY modified_at_epoch DESC
         ''')
         return [dict(row) for row in cursor.fetchall()]

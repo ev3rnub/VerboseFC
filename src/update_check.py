@@ -18,13 +18,13 @@ Two things make this module exist:
 The marker (checked into the repo, rebuilt with --bump before a push):
 
     {"version": "2026-12-01",
-     "fingerprint": "<16 hex>",            # sha256 over shipped src payload
+     "fingerprint": "<64 hex>",            # sha256 over canonical manifest
      "notes": "one line: what changed / why update"}
 
-The fingerprint covers every src/*.py except test_*.py (tests differ
-between dev machines and tell a user nothing) plus requirements.txt —
-changing any shipped file changes the fingerprint, which is why run_tests
-fails when the shipped marker goes stale (test_update_check §5).
+The fingerprint covers every installed runtime file recursively, including
+packages, data and dependency declarations. Tests and caches are excluded
+from BOTH fingerprinting and installation. RELEASE.json is metadata, not
+payload; installation writes the trusted published marker instead.
 
 CLI (from src/):  python update_check.py --bump   # rewrite RELEASE.json
                   python update_check.py --show   # fetch and compare now
@@ -33,15 +33,17 @@ CLI (from src/):  python update_check.py --bump   # rewrite RELEASE.json
 import hashlib
 import json
 import os
+import stat
 import threading
 import time
 import urllib.error
 import urllib.request
 from pathlib import Path
 
-# What counts as "the shipped program" for the fingerprint.
-PAYLOAD_EXCLUDE_PREFIX = "test_"
-PAYLOAD_EXTRA_FILES = ("requirements.txt",)
+# This selector is also the installation allowlist. Never copy a broader
+# tree than the one fingerprinted here (packages can shadow .py modules).
+PAYLOAD_EXCLUDE_DIRS = frozenset(("__pycache__", ".pytest_cache", "tests"))
+FINGERPRINT_FORMAT = "sha256-manifest-v1"
 
 # Fetched once per process start unless a site overrides via environment
 # (a site running a PRIVATE mirror sets VERBOSEFC_RELEASE_URL to a URL
@@ -61,26 +63,64 @@ _LOCK = threading.Lock()
 _STATE = {"state": "unstarted", "result": None, "checked_at": None}
 
 
-def src_fingerprint(src_dir) -> str:
-    """16-hex fingerprint over the shipped payload of src_dir (pure I/O)."""
+def runtime_payload_files(src_dir) -> tuple[Path, ...]:
+    """Canonical relative paths of regular runtime files; no links/devices.
+
+    Walk without following links, including hidden files and nested packages.
+    Only the root release marker, test modules and cache/test directories are
+    omitted. The installer uses this exact list, so excluded code never lands.
+    """
     src_dir = Path(src_dir)
-    files = sorted(p for p in src_dir.glob("*.py")
-                   if not p.name.startswith(PAYLOAD_EXCLUDE_PREFIX))
-    files += [src_dir / name for name in PAYLOAD_EXTRA_FILES]
-    h = hashlib.sha256()
-    for p in files:
-        if not p.exists():
-            continue
-        h.update(p.name.encode("utf-8"))
-        h.update(b"\0")
-        h.update(p.read_bytes())
-        h.update(b"\0")
-    return h.hexdigest()[:16]
+    if src_dir.is_symlink() or not src_dir.is_dir():
+        raise ValueError("runtime payload must be a real directory")
+    files = []
+
+    def walk_error(exc):
+        raise exc
+
+    for root, dirs, names in os.walk(src_dir, followlinks=False, onerror=walk_error):
+        root = Path(root)
+        kept_dirs = []
+        for name in dirs:
+            path = root / name
+            if not stat.S_ISDIR(path.lstat().st_mode):
+                raise ValueError(f"non-directory runtime entry: {path.name}")
+            if name not in PAYLOAD_EXCLUDE_DIRS:
+                kept_dirs.append(name)
+        dirs[:] = kept_dirs
+        for name in names:
+            path = root / name
+            if not stat.S_ISREG(path.lstat().st_mode):
+                raise ValueError(f"non-regular runtime file: {path.name}")
+            rel = path.relative_to(src_dir)
+            if rel == Path("RELEASE.json") or (
+                    name.startswith("test_") and name.endswith(".py")):
+                continue
+            files.append(rel)
+    return tuple(sorted(files, key=lambda p: p.as_posix()))
+
+
+def src_fingerprint(src_dir) -> str:
+    """Full SHA256 over a canonical path/size/content-digest manifest."""
+    src_dir = Path(src_dir)
+    manifest = []
+    for rel in runtime_payload_files(src_dir):
+        digest = hashlib.sha256()
+        size = 0
+        with (src_dir / rel).open("rb") as source:
+            while chunk := source.read(65536):
+                size += len(chunk)
+                digest.update(chunk)
+        manifest.append([rel.as_posix(), size, digest.hexdigest()])
+    encoded = json.dumps([FINGERPRINT_FORMAT, manifest], ensure_ascii=True,
+                         separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
 
 
 def build_marker(src_dir, notes: str = "") -> dict:
     return {"version": time.strftime("%Y-%m-%d"),
             "fingerprint": src_fingerprint(src_dir),
+            "fingerprint_format": FINGERPRINT_FORMAT,
             "notes": notes}
 
 

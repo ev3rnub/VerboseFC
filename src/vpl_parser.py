@@ -1133,10 +1133,13 @@ def run_vpl(db, stages: list, default_limit: int = DEFAULT_LIMIT) -> VplResult:
             db, scope=(base, params), fast_hash=dedupe.fast,
             limit=dedupe.limit if dedupe.limit is not None else DEFAULT_LIMIT)
         df = pd.DataFrame([{'hash': g['hash'], 'count': g['count'],
-                            'size': g['size'], 'paths': json.dumps(g['paths'])}
+                            'size': g['size'], 'paths': json.dumps(g['paths']),
+                            'mode': g['mode']}
                            for g in groups])
+        candidates = sum(g['mode'] != 'full' for g in groups)
         return VplResult(df, f"dedupe{' (fast)' if dedupe.fast else ''}: "
-                             f"{len(groups)} group(s)", len(df))
+                             f"{len(groups)} group(s), {candidates} prefix/legacy candidate(s); "
+                             "fresh full verification required before moving", len(df))
 
     order = sort.order if sort else ('bm25(content) ASC' if searches else 'modified_at_epoch DESC')
     if isinstance(win, TailStage):

@@ -10,6 +10,8 @@ from typing import Dict, List, Optional, Callable
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from content_extractor import ContentExtractor
 from db import SearchDatabase
+from safe_fs_integrity import open_regular, file_identity
+from scan_runner import compute_hashes
 
 
 class FileIndexer:
@@ -46,8 +48,10 @@ class FileIndexer:
     
     def _get_file_stats(self, file_path: Path) -> Dict:
         """Get file system statistics."""
-        stats = file_path.stat()
+        with open_regular(file_path) as stream:
+            stats = os.fstat(stream.fileno())
         return {
+            'hash_signature': repr(file_identity(stats)),
             'size_bytes': stats.st_size,
             'size_human': self._get_human_size(stats.st_size),
             'created_at': time.ctime(stats.st_ctime),
@@ -67,39 +71,27 @@ class FileIndexer:
         return f"{size:.2f} TB"
     
     def _compute_hashes(self, file_path: str) -> Dict[str, str]:
-        """Computes the enabled hashes in chunks. Disabled hashes return ''."""
-        import hashlib
-        md5_hash = hashlib.md5() if self.hash_md5 else None
-        sha256_hash = hashlib.sha256() if self.hash_sha256 else None
-        if md5_hash is None and sha256_hash is None:
-            return {"md5": "", "sha256": ""}
-        limit = int(self.fast_hash_mb * 1024 * 1024) if self.fast_hash_mb > 0 else None
-        try:
-            with open(file_path, "rb") as f:
-                read = 0
-                while True:
-                    n = 4096
-                    if limit is not None:
-                        n = min(4096, limit - read)
-                        if n <= 0:
-                            break
-                    chunk = f.read(n)
-                    if not chunk:
-                        break
-                    if md5_hash is not None:
-                        md5_hash.update(chunk)
-                    if sha256_hash is not None:
-                        sha256_hash.update(chunk)
-                    read += len(chunk)
-            return {
-                "md5": md5_hash.hexdigest() if md5_hash is not None else "",
-                "sha256": sha256_hash.hexdigest() if sha256_hash is not None else ""
-            }
-        except Exception:
-            return {
-                "md5": "ERROR" if self.hash_md5 else "",
-                "sha256": "ERROR" if self.hash_sha256 else ""
-            }
+        """Hash only regular descriptors and retain exact coverage/settings."""
+        return compute_hashes(file_path, self.hash_md5, self.hash_sha256,
+                              self.hash_limit_bytes or None)
+
+    @property
+    def hash_limit_bytes(self):
+        return max(1, int(self.fast_hash_mb * 1024 * 1024)) if self.fast_hash_mb > 0 else 0
+
+    def is_unchanged(self, file_path):
+        """Shared scan/watch cache gate: identity AND hash configuration match."""
+        stored = self.db.get_file_by_path(str(file_path))
+        if not stored:
+            return False
+        with open_regular(file_path) as stream:
+            signature = repr(file_identity(os.fstat(stream.fileno())))
+        return (stored.get('hash_signature') == signature
+                and stored.get('hash_mode') == ('prefix' if self.hash_limit_bytes else 'full')
+                and stored.get('hash_limit_bytes') == self.hash_limit_bytes
+                and all((stored.get(col) not in ('', 'ERROR', None)) if enabled
+                        else not stored.get(col)
+                        for col, enabled in (('md5', self.hash_md5), ('sha256', self.hash_sha256))))
     
     def _reusable_hashes(self, file_path: str,
                          scan_hashes: Optional[Dict[str, tuple]]) -> Optional[Dict[str, str]]:
@@ -119,13 +111,22 @@ class FileIndexer:
         entry = scan_hashes.get(file_path)
         if not entry:
             return None
-        md5, sha256 = (list(entry) + ["", ""])[:2]
+        # Legacy tuples do not carry coverage/identity and must be recomputed.
+        if not isinstance(entry, dict):
+            return None
+        with open_regular(file_path) as stream:
+            signature = repr(file_identity(os.fstat(stream.fileno())))
+        if (entry.get('hash_signature') != signature
+                or entry.get('hash_mode') != ('prefix' if self.hash_limit_bytes else 'full')
+                or entry.get('hash_limit_bytes') != self.hash_limit_bytes):
+            return None
+        md5, sha256 = entry.get('md5'), entry.get('sha256')
         if self.hash_md5 and (not md5 or md5 == "ERROR"):
             return None
         if self.hash_sha256 and (not sha256 or sha256 == "ERROR"):
             return None
-        return {"md5": md5 if self.hash_md5 else "",
-                "sha256": sha256 if self.hash_sha256 else ""}
+        return dict(entry, md5=md5 if self.hash_md5 else "",
+                    sha256=sha256 if self.hash_sha256 else "")
 
     def _is_ignored_name(self, file_path: Path) -> bool:
         """Files that should not be indexed at all (Windows shell leftovers)."""
@@ -170,6 +171,8 @@ class FileIndexer:
             hashes = self._reusable_hashes(str(file_path), scan_hashes)
             if hashes is None:
                 hashes = self._compute_hashes(str(file_path))
+            if hashes.get('hash_signature') != stats['hash_signature']:
+                raise OSError("File changed between metadata and hashing")
             
             # Categorize file
             file_category = self.extractor.categorize_file(file_path)
@@ -189,6 +192,9 @@ class FileIndexer:
                 # its metadata, only the text extraction is skipped.
                 self._stats['content_skipped'] = self._stats.get('content_skipped', 0) + 1
             
+            with open_regular(file_path) as stream:
+                if repr(file_identity(os.fstat(stream.fileno()))) != stats['hash_signature']:
+                    raise OSError("File changed during extraction")
             return {
                 'name': file_path.name,
                 'full_path': str(file_path),
@@ -196,6 +202,9 @@ class FileIndexer:
                 'size_human': stats['size_human'],
                 'md5': hashes['md5'],
                 'sha256': hashes['sha256'],
+                'hash_mode': hashes.get('hash_mode', 'unknown'),
+                'hash_limit_bytes': hashes.get('hash_limit_bytes', 0),
+                'hash_signature': hashes.get('hash_signature', ''),
                 'extension': file_path.suffix.lower(),
                 'file_type': file_type_display,
                 'file_category': file_category,
@@ -319,8 +328,7 @@ class FileIndexer:
             kept = []
             for p in file_paths:
                 try:
-                    stored = self.db.get_indexed_mtime(str(p))
-                    if stored is not None and abs(stored - p.stat().st_mtime) < 1e-6:
+                    if self.is_unchanged(p):
                         self._stats['skipped'] += 1
                         continue
                 except Exception:

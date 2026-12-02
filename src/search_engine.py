@@ -24,8 +24,12 @@ What remains here:
 
 import re
 import logging
-from typing import Dict, List, Tuple, Any
+from typing import Dict, List, Tuple, Any, TYPE_CHECKING
 from db import SearchDatabase
+
+if TYPE_CHECKING:
+    from enhanced_features import SearchHistory
+    from ux_enhancements import SearchSuggestions
 
 logger = logging.getLogger(__name__)
 

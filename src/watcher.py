@@ -39,8 +39,20 @@ class _EventHandler(FileSystemEventHandler):
         self.error_samples = []
         self.max_error_samples = max_error_samples
         self.callback_errors = 0
+        self._active = True
+        self._dispatch_lock = threading.Lock()
+
+    def deactivate(self):
+        """Wait for any callback already dispatching, then revoke delivery."""
+        with self._dispatch_lock:
+            self._active = False
 
     def _emit(self, event_type: str, path: str, dest_path: Optional[str] = None):
+        with self._dispatch_lock:
+            if self._active:
+                self._deliver(event_type, path, dest_path)
+
+    def _deliver(self, event_type: str, path: str, dest_path: Optional[str] = None):
         if not path:
             return
         name = Path(path).name
@@ -93,7 +105,7 @@ class FolderWatcher:
         self.observer = Observer()
         self.observer.daemon = True
         self.observer.start()
-        self.watches: Dict[str, Dict] = {}  # id -> {'path': str, 'wd': handler}
+        self.watches: Dict[str, Dict] = {}  # id -> path, ObservedWatch, handler
         self._lock = threading.Lock()
 
     def watch(self, path: str) -> str:
@@ -106,22 +118,23 @@ class FolderWatcher:
                 if w['path'] == str(p):
                     return wid  # already watching
             handler = _EventHandler(str(p), self.on_event)
-            self.observer.schedule(handler, str(p), recursive=True)
+            watch = self.observer.schedule(handler, str(p), recursive=True)
             wid = uuid.uuid4().hex[:8]
-            self.watches[wid] = {'path': str(p), 'wd': handler}
+            self.watches[wid] = {'path': str(p), 'wd': watch, 'handler': handler}
             return wid
 
     def unwatch(self, watch_id: str) -> bool:
         """Stop watching a folder by id."""
         with self._lock:
-            w = self.watches.pop(watch_id, None)
-        if not w:
-            return False
-        try:
+            w = self.watches.get(watch_id)
+            if not w:
+                return False
+            # Revoke callbacks, including events already queued by watchdog.
+            # Keep the registration visible if unscheduling raises.
+            w['handler'].deactivate()
             self.observer.unschedule(w['wd'])
-        except Exception:
-            pass  # never let an unwatch turn into a crash dialog
-        return True
+            del self.watches[watch_id]
+            return True
 
     def watched_paths(self) -> list:
         with self._lock:
@@ -129,6 +142,9 @@ class FolderWatcher:
 
     def stop(self):
         """Stop the Observer thread entirely and forget every watch."""
+        with self._lock:
+            for w in self.watches.values():
+                w['handler'].deactivate()
         try:
             self.observer.stop()
             self.observer.join(timeout=3)

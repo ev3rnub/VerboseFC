@@ -42,6 +42,7 @@ def make_db() -> SearchDatabase:
              created_at_epoch=NOW - 86400 * 10, modified_at_epoch=NOW - 86400 * 10),
     ]
     for f in files:
+        f.update(hash_mode="full", hash_limit_bytes=0)
         db.insert_file(f)
     return db
 
@@ -290,6 +291,7 @@ def main():
     def add(path, size, content, h):
         db.insert_file(dict(name=os.path.basename(path), full_path=path,
                             size_bytes=size, size_human=f"{size // 1024**2} MB",
+                            hash_mode="full", hash_limit_bytes=0,
                             md5=h[0], sha256=h[1], extension=os.path.splitext(path)[1],
                             file_type="application/octet-stream", file_category="data",
                             created_at_epoch=NOW, modified_at_epoch=NOW,
@@ -304,7 +306,7 @@ def main():
 
     r = run('dedupe')
     g = {row['hash']: (row['count'], json.loads(row['paths'])) for _, row in r.df.iterrows()}
-    assert list(r.df.columns) == ['hash', 'count', 'size', 'paths'], list(r.df.columns)
+    assert list(r.df.columns) == ['hash', 'count', 'size', 'paths', 'mode'], list(r.df.columns)
     assert g['A1'][0] == 3 and g['A1'][1] == ["/r/backups/q1-back.pdf",
                                              "/r/backups/q1-copy.pdf", "/r/reports/q1.pdf"]
     assert g['F1'][0] == 2, g          # full mode keys on the hash alone: size may differ

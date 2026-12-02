@@ -118,9 +118,14 @@ def find_duplicate_groups(db, scope: Optional[Tuple[str, Sequence]] = None, *,
     # tab used to filter the results DataFrame before regroupping).
 
     # -- query 1: which keys hold more than one file? ------------------------
-    group_cols = [f"f.{hash_col}"] + (["f.size_bytes"] if fast_hash else [])
-    size_frag = "f.size_bytes AS s, " if fast_hash else "MAX(f.size_bytes) AS s, "
-    sql1 = (f"SELECT f.{hash_col} AS h, {size_frag}COUNT(*) AS cnt "
+    # Unknown legacy digests remain candidates, never "full" duplicates.
+    # Prefix lengths must agree as well: SHA256(prefix_1) and
+    # SHA256(prefix_2) are not interchangeable provenance.
+    size_key = "f.size_bytes" if fast_hash else (
+        "CASE WHEN f.hash_mode='full' THEN -1 ELSE f.size_bytes END")
+    group_cols = [f"f.{hash_col}", "f.hash_mode", "f.hash_limit_bytes", size_key]
+    sql1 = (f"SELECT f.{hash_col} AS h, MAX(f.size_bytes) AS s, "
+            f"{size_key} AS sk, f.hash_mode AS hm, f.hash_limit_bytes AS hl, COUNT(*) AS cnt "
             f"{from_where} AND f.{hash_col} NOT IN ({_bad_sql()}) "
             f"GROUP BY {', '.join(group_cols)} HAVING cnt > 1 "
             f"ORDER BY cnt DESC, s DESC, h ASC")
@@ -129,7 +134,7 @@ def find_duplicate_groups(db, scope: Optional[Tuple[str, Sequence]] = None, *,
         sql1 += " LIMIT ?"
         params.append(limit)
     cur.execute(sql1, params)
-    keys: List[tuple] = [(r['h'], r['s']) if fast_hash else (r['h'],)
+    keys: List[tuple] = [(r['h'], r['hm'], r['hl'], r['sk'])
                          for r in cur.fetchall()]
     if not keys:
         return []
@@ -138,17 +143,14 @@ def find_duplicate_groups(db, scope: Optional[Tuple[str, Sequence]] = None, *,
     # shared scope — the pipeline's search/where filters survive into both) --
     members: Dict[tuple, List[Dict]] = {k: [] for k in keys}
     hashes = sorted({k[0] for k in keys})
-    sizes = sorted({k[1] for k in keys}) if fast_hash else None
     for i in range(0, len(hashes), _IN_CHUNK):
         chunk = hashes[i:i + _IN_CHUNK]
         where2 = f"AND f.{hash_col} IN ({', '.join('?' * len(chunk))})"
         bind = list(scope_params) + chunk
-        if sizes is not None:                      # fast key = (hash, size)
-            where2 += f" AND f.size_bytes IN ({', '.join('?' * len(sizes))})"
-            bind += sizes
         cur.execute(f"SELECT f.* {from_where} {where2}", bind)
         for r in cur.fetchall():
-            key = (r[hash_col], r['size_bytes']) if fast_hash else (r[hash_col],)
+            key = (r[hash_col], r['hash_mode'], r['hash_limit_bytes'],
+                   r['size_bytes'] if fast_hash or r['hash_mode'] != 'full' else -1)
             bucket = members.get(key)
             if bucket is not None:
                 bucket.append(dict(r))
@@ -166,14 +168,18 @@ def find_duplicate_groups(db, scope: Optional[Tuple[str, Sequence]] = None, *,
         g = {'hash': key[0], 'count': len(rows), 'size': first['size_bytes'],
              'name': first['name'], 'size_human': first['size_human'],
              'paths': [r['full_path'] for r in rows],
-             'mode': 'fast' if fast_hash else 'full', 'hash_col': hash_col}
+             'mode': ('fast' if fast_hash or key[1] == 'prefix'
+                      else 'full' if key[1] == 'full' else 'unknown'),
+             'hash_mode': key[1], 'hash_limit_bytes': key[2],
+             'hash_col': hash_col}
         if return_files:
             g['files'] = [{'full_path': r['full_path'], 'name': r['name'],
                            'size_bytes': r['size_bytes'],
                            'size_human': r['size_human'],
                            'modified_at': r['modified_at'],
                            'modified_at_epoch': r['modified_at_epoch'],
-                           'hash': r[hash_col]} for r in rows]
+                           'hash': r[hash_col], 'hash_mode': r['hash_mode'],
+                           'hash_limit_bytes': r['hash_limit_bytes']} for r in rows]
         groups.append(g)
     return groups
 
@@ -199,9 +205,14 @@ def check_group_copies(db, group: Dict) -> Dict[str, List[str]]:
     conn = db._get_connection()
     cur = conn.cursor()
     hash_col = group.get('hash_col') or 'sha256'
+    if hash_col not in ('sha256', 'md5'):
+        raise ValueError("Invalid hash column")
     sql = f"SELECT full_path FROM files WHERE {hash_col} = ?"
     params: list = [group['hash']]
-    if group.get('mode') == 'fast':
+    if 'hash_mode' in group:
+        sql += " AND hash_mode = ? AND hash_limit_bytes = ?"
+        params += [group['hash_mode'], group.get('hash_limit_bytes', 0)]
+    if group.get('mode') in ('fast', 'unknown'):
         sql += " AND size_bytes = ?"
         params.append(group.get('size'))
     indexed = {r['full_path'] for r in cur.execute(sql, params)}

@@ -25,8 +25,10 @@ Everything is *declarative*: change a rule and click **Apply** (or run
 import json
 import re
 import sqlite3
+import time
 from datetime import datetime
 from typing import Dict, List, Optional
+from parser_isolation import IsolationError, MAX_REGEX_INPUT_CHARS, regex_request
 
 # Built-in VPL field names — an extraction with one of these names is exposed
 # as `kv:<name>` instead of shadowing the built-in column.
@@ -48,6 +50,41 @@ def _now() -> str:
 
 class IngestionError(ValueError):
     """Raised for invalid ingestion configuration, with a readable message."""
+
+
+def bounded_regex(pattern: str, text=None):
+    """Shared persisted-rule/tester boundary; never execute user regex locally."""
+    try:
+        return regex_request(pattern, text)
+    except (IsolationError, OSError) as exc:
+        raise IngestionError(f'regex: {exc}') from exc
+
+
+def test_regex_matches(db, pattern: str) -> List[Dict]:
+    """Test a bounded sample, with per-match and whole-sample deadlines."""
+    if not pattern.strip():
+        raise IngestionError('test: enter a regex first')
+    if bounded_regex(pattern)['groups'] < 1:
+        raise IngestionError('test: regex needs one capture group, e.g. (word)')
+    rows = db.read_query(
+        'SELECT f.name, substr(c.full_content, 1, ?) AS full_content FROM files f '
+        'JOIN content c ON c.file_id = f.id LIMIT 200',
+        (MAX_REGEX_INPUT_CHARS + 1,))
+    hits = []
+    deadline = time.monotonic() + 5.0
+    remaining = 2_000_000
+    for row in rows:
+        text = row['full_content'] or ''
+        remaining -= len(text)
+        if remaining < 0 or time.monotonic() >= deadline:
+            raise IngestionError('test: sample execution budget exceeded; narrow the index sample')
+        match = bounded_regex(pattern, text)['match']
+        if match:
+            hits.append({'file': row['name'], 'value': match['value'],
+                         'context': text[max(0, match['start'] - 30):match['end'] + 30]})
+        if len(hits) >= 15:
+            break
+    return hits
 
 
 class IngestionStore:
@@ -133,11 +170,11 @@ class IngestionStore:
         return ext.lower() in exts.split('|')
 
     @staticmethod
-    def _check_regex(pattern: str, what: str) -> None:
+    def _check_regex(pattern: str, what: str) -> int:
         try:
-            re.compile(pattern)
-        except re.error as e:
-            raise IngestionError(f"{what}: invalid regex — {e}")
+            return bounded_regex(pattern)['groups']
+        except IngestionError as e:
+            raise IngestionError(f"{what}: invalid or unsafe regex — {e}") from e
 
     # --- indexes / data inputs ----------------------------------------------
 
@@ -234,8 +271,7 @@ class IngestionStore:
         regex = (regex or '').strip()
         if not regex:
             raise IngestionError("field: regex is required")
-        self._check_regex(regex, 'field')
-        if re.compile(regex).groups < 1:
+        if self._check_regex(regex, 'field') < 1:
             raise IngestionError("field: regex needs at least one capture group, e.g. r'(\\w+@\\w+)'")
         sourcetype = (sourcetype or '').strip().lower()
         cur = self._conn().cursor()
@@ -287,10 +323,8 @@ class IngestionStore:
         idx_rules = self.list_indexes()
         styp_rules = self.list_sourcetypes()
         field_rules = self.list_fields()
-        # Precompile content regexes once.
-        styp_rules = [dict(r, _re=re.compile(r['content_regex']) if r['content_regex'] else None)
-                      for r in styp_rules]
-        field_rules = [dict(r, _re=re.compile(r['regex'])) for r in field_rules]
+        # Even stored rules may predate validation; compilation AND matching
+        # happen only in deadline-bound subprocesses.
 
         query = ('SELECT id, full_path, extension, file_category, file_type '
                  'FROM files WHERE index_name IS NULL'
@@ -303,9 +337,13 @@ class IngestionStore:
         updated = 0
         for f in files:
             index_name = self._assign_index(f['full_path'], f['extension'], idx_rules)
-            sourcetype = self._assign_sourcetype(
-                f['extension'], f['full_path'], f['file_category'], f['file_type'], styp_rules)
-            extracted = self._extract_fields(f['id'], f['file_category'], field_rules)
+            try:
+                sourcetype = self._assign_sourcetype(
+                    f['extension'], f['full_path'], f['file_category'], f['file_type'], styp_rules)
+                extracted = self._extract_fields(f['id'], f['file_category'], field_rules)
+            except IngestionError as exc:
+                conn.rollback()  # do not strand a write lock after a killed rule
+                raise IngestionError(f'reindex stopped at file {f["id"]}: {exc}') from exc
             cur.execute(
                 'UPDATE files SET index_name = ?, sourcetype = ?, extracted_json = ? WHERE id = ?',
                 (index_name, sourcetype,
@@ -335,7 +373,8 @@ class IngestionStore:
                 continue
             if r['path_contains'] and r['path_contains'].lower() not in (full_path or '').lower():
                 continue
-            if r['_re'] is not None and not r['_re'].search(file_type or ''):
+            if r['content_regex'] and not bounded_regex(
+                    r['content_regex'], file_type or '')['match']:
                 continue
             return r['name']
         return (category or 'other').lower()
@@ -344,7 +383,8 @@ class IngestionStore:
         if not field_rules:
             return {}
         cur = self._conn().cursor()
-        cur.execute('SELECT full_content FROM content WHERE file_id = ?', (file_id,))
+        cur.execute('SELECT substr(full_content, 1, ?) AS full_content FROM content '
+                    'WHERE file_id = ?', (MAX_REGEX_INPUT_CHARS + 1, file_id))
         row = cur.fetchone()
         content = row['full_content'] if row else None
         if not content:
@@ -353,11 +393,11 @@ class IngestionStore:
         for r in field_rules:
             if r['sourcetype'] and r['sourcetype'] != (category or '').lower():
                 continue
-            m = r['_re'].search(content)
+            m = bounded_regex(r['regex'], content)['match']
             if not m:
                 continue
             key = r['name'] if r['name'] not in RESERVED_FIELDS else f"kv:{r['name']}"
-            out[key] = m.group(1)
+            out[key] = m['value']
         return out
 
     # --- reporting for the UI / VPL ------------------------------------------

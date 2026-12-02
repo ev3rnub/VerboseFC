@@ -21,7 +21,8 @@ from indexer import FileIndexer
 from search_engine import SearchEngine, create_search_engine
 from scan_runner import ScanController, get_human_size
 from file_actions import (open_path, reveal_path, move_to_trash, backup_move,
-                        duplicate_mover_targets, move_files_out, picker_options)
+                        duplicate_mover_targets, verified_duplicate_move,
+                        move_files_out, picker_options)
 from update_check import start_update_check, snapshot_update_check, MARKER_PATH
 from update_apply import (UPDATE_ENABLED, POLL_BUDGET, make_staging,
                          start_update_apply, snapshot_update_apply, reset_update_apply)
@@ -29,6 +30,7 @@ from watcher import FolderWatcher
 from watch_indexer import WatchIndexLoop
 from saved_searches import SavedSearchStore
 from search_page import render_search_tab
+from display_safety import literal_markdown, spreadsheet_csv
 from ingestion import IngestionStore
 from ingestion_page import render_ingestion_tab
 
@@ -94,7 +96,7 @@ def render_disk_map(sdf: pd.DataFrame) -> None:
     total_cur = int(cur_files['size_bytes'].sum())
     cur_name = os.path.basename(cur) or cur
 
-    st.caption(f"📍 **{cur}**")
+    st.text(f"📍 {cur}")
     m1, m2, m3 = st.columns(3)
     m1.metric("Folder size", get_human_size(total_cur))
     m2.metric("Files", f"{len(cur_files):,}")
@@ -400,10 +402,14 @@ def main():
 
     # --- Database / services ---
     if persistent_index:
-        PERSISTENT_DB_PATH.parent.mkdir(parents=True, exist_ok=True)
         db_path = str(PERSISTENT_DB_PATH)
     else:
-        db_path = os.path.join(tempfile.gettempdir(), f"verboseFC_{os.getpid()}.db")
+        if '_temporary_index' not in st.session_state:
+            # Random, owner-only directory, retained across reruns and cleaned
+            # by TemporaryDirectory at process shutdown/session collection.
+            st.session_state['_temporary_index'] = tempfile.TemporaryDirectory(
+                prefix="verbosefc-index-")
+        db_path = str(Path(st.session_state['_temporary_index'].name) / "index.db")
 
     # Services are rebuilt only when their configuration changes. The scan
     # progress loop reruns this script about every second, and a brand-new
@@ -495,7 +501,8 @@ def main():
             phase_label = {"walk": "🚶 Walking directories", "hash": "🔐 Hashing files",
                            "index": "📚 Indexing files"}.get(snap['phase'], snap['phase'])
             status_label = {"running": "running", "paused": "PAUSED", "cancelling": "cancelling…"}.get(snap['status'], snap['status'])
-            st.info(f"**Scan {status_label}** — {phase_label} — {snap['done']}/{snap['total']} — `{snap['current'][:90]}`")
+            st.info(f"**Scan {status_label}** — {phase_label} — {snap['done']}/{snap['total']} — "
+                    + literal_markdown(snap['current'][:90]))
             if snap['total']:
                 st.progress(min(1.0, snap['done'] / snap['total']))
 
@@ -584,7 +591,7 @@ def main():
             df = st.session_state['scan_results']
             root = st.session_state.get('scan_root', Path.cwd())
 
-            st.subheader(f"📁 Files from: {root}")
+            st.subheader(literal_markdown(f"📁 Files from: {root}"))
 
             tab1, tab2, tab3 = st.tabs(["📄 File List", "👯 Duplicates", "🌳 Tree View"])
 
@@ -606,11 +613,11 @@ def main():
                         st.success(f"Done: {n_moved} moved, {n_gone} already "
                                    f"missing — nothing failed.")
                     for m in mv_messages[:50]:
-                        st.caption(m)
+                        st.text(m)
 
                 st.dataframe(df, width='stretch')
 
-                csv = df.to_csv(index=False).encode('utf-8')
+                csv = spreadsheet_csv(df)
                 st.download_button("Download CSV Report", csv, "file_report.csv", "text/csv")
 
                 st.divider()
@@ -764,12 +771,11 @@ def main():
                 elif 'md5' in df.columns and (df['md5'] != '').any():
                     hash_col = 'md5'
 
-                fast_mode = bool(st.session_state.get('fast_hash_used'))
                 db_has_hashes = has_hash_data(db)
-                dup_groups = (find_duplicate_groups(db, fast_hash=fast_mode,
-                                                    return_files=True)
+                dup_groups = (find_duplicate_groups(db, return_files=True)
                               if db_has_hashes else [])
-                mode_note = " (fast mode: first 1 MB + size — rare false positives possible)" if fast_mode else ""
+                mode_note = (" (includes prefix/legacy candidates — fully verified before moving)"
+                             if any(g['mode'] != 'full' for g in dup_groups) else "")
 
                 if not db.get_file_count():
                     st.info("The search index is empty this session — start a Scan & Index "
@@ -840,7 +846,7 @@ def main():
                             moved, failed, messages = apply_note
                             st.success(f"Done: {moved} moved, {failed} failed.")
                             for m in messages[:50]:
-                                st.caption(m)
+                                st.text(m)
 
                         def _apply_duplicate_groups():
                             """Move the non-kept copies of every ticked group."""
@@ -865,10 +871,10 @@ def main():
                                     continue
                                 for path in targets:
                                     try:
-                                        if action == "Move to Trash":
-                                            msg = move_to_trash(path)
-                                        else:
-                                            msg = backup_move(path, backup_path, str(root))
+                                        msg = verified_duplicate_move(
+                                            path, keeper_path,
+                                            "trash" if action == "Move to Trash" else "backup",
+                                            backup_path, str(root))
                                         messages.append(msg)
                                         moved += 1
                                         # A moved file leaves the results frame AND the
@@ -914,13 +920,18 @@ def main():
                         for g in dup_groups[:DUP_GROUPS_SHOWN]:
                             gkey = _dup_group_key(g)
                             gdf = pd.DataFrame(g['files'])
-                            with st.expander(f"🔁 {g['count']} copies — {g['size_human']} — {g['name']}"):
+                            with st.expander(literal_markdown(
+                                    f"🔁 {g['count']} copies — {g['size_human']} — {g['name']}")):
+                                if g['mode'] != 'full':
+                                    st.caption("Prefix/legacy candidate only — full content "
+                                               "will be verified before each move.")
                                 # Per-copy details: the hash that grouped these files,
                                 # plus size and modified time for every copy. In fast
                                 # mode a group is only a candidate duplicate (first 1 MB
                                 # + size); unreadable files (the literal 'ERROR' digest)
                                 # and hash-less rows are skipped by the grouping query
-                                # itself, so every listed group is same-content.
+                                # itself. Listed groups still require fresh
+                                # full-content verification before moving.
                                 shown = gdf.copy()
                                 shown['hash'] = shown['hash'].map(_short_hash)
                                 st.dataframe(
@@ -947,7 +958,8 @@ def main():
                                     "Keep this copy",
                                     paths,
                                     index=keeper_default,
-                                    format_func=lambda p, e=epoch_by_path: f"{p}  (modified {time.ctime(e[p] if e[p] is not None else 0)})",
+                                    format_func=lambda p, e=epoch_by_path: literal_markdown(
+                                        f"{p}  (modified {time.ctime(e[p] if e[p] is not None else 0)})"),
                                     key=f"dupkeep_{gkey}"
                                 )
                                 act = st.checkbox("Act on this group (move the other copies)", key=f"dupgrp_{gkey}")
@@ -1124,6 +1136,7 @@ def main():
                         if watcher:
                             try:
                                 watcher.watch(str(p))
+                                watch_loop.allow_root(str(p))
                             except Exception as e:
                                 st.error(f"Could not watch {p}: {e}")
                         st.success(f"Added: {p}")
@@ -1148,13 +1161,14 @@ def main():
                     db, indexer,
                     scan_active=lambda: (scan_cell.get('ctrl') is not None
                                          and scan_cell['ctrl'].is_active()),
-                    index_enabled=lambda wp: auto_idx.get(wp, True),
+                    index_enabled=lambda wp: auto_idx.get(wp, False),
                 )
                 watcher = FolderWatcher(watch_loop.handle)
                 st.session_state['watch_loop'] = watch_loop
                 st.session_state['watcher'] = watcher
                 for wp in st.session_state['watch_paths']:
                     try:
+                        auto_idx.setdefault(wp, True)
                         watcher.watch(wp)
                     except Exception as e:
                         st.error(f"Could not watch {wp}: {e}")
@@ -1188,7 +1202,7 @@ def main():
             for wp in list(st.session_state['watch_paths']):
                 c1, c2, c3 = st.columns([4, 2, 1])
                 with c1:
-                    st.write(f"📁 `{wp}`")
+                    st.text(f"📁 {wp}")
                 with c2:
                     # Alert-only watching stays possible per folder: watchers on
                     # huge trees can fire thousands of events a second, so the
@@ -1202,13 +1216,19 @@ def main():
                              "logged while monitoring runs.")
                 with c3:
                     if st.button("Remove", key=f"unwatch_{wp}"):
-                        st.session_state['watch_paths'].remove(wp)
-                        auto_idx.pop(wp, None)
-                        if watcher:
-                            for wid, w in list(watcher.watches.items()):
-                                if w['path'] == wp:
-                                    watcher.unwatch(wid)
-                        st.rerun()
+                        try:
+                            if watcher:
+                                for wid, w in list(watcher.watches.items()):
+                                    if w['path'] == wp:
+                                        watcher.unwatch(wid)
+                            if watch_loop:
+                                watch_loop.revoke_root(wp)
+                        except Exception as e:
+                            st.error(f"Could not stop watching {wp}: {e}")
+                        else:
+                            auto_idx.pop(wp, None)
+                            st.session_state['watch_paths'].remove(wp)
+                            st.rerun()
 
         st.divider()
         st.subheader("🚨 Alerts")

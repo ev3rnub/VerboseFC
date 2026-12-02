@@ -9,9 +9,11 @@ import inspect
 import os
 import time
 import threading
+import stat
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 from typing import Callable, Dict, List, Optional
+from safe_fs_integrity import open_regular, file_identity
 
 SKIP_NAMES = {"thumbs.db", "$desktop.ini", ".ds_store"}
 # Directories never descended into (recycle bins / trash — can be network-backed and hang)
@@ -36,12 +38,11 @@ def compute_hashes(file_path: str, md5: bool = True, sha256: bool = True,
     """
     md5_h = hashlib.md5() if md5 else None
     sha_h = hashlib.sha256() if sha256 else None
-    if md5_h is None and sha_h is None:
-        return {"md5": "", "sha256": ""}
     try:
-        with open(file_path, "rb") as f:
+        with open_regular(file_path) as f:
+            before = os.fstat(f.fileno())
             read = 0
-            while True:
+            while md5_h is not None or sha_h is not None:
                 n = 4096
                 if fast_limit is not None:
                     n = min(4096, fast_limit - read)
@@ -55,9 +56,14 @@ def compute_hashes(file_path: str, md5: bool = True, sha256: bool = True,
                 if sha_h is not None:
                     sha_h.update(chunk)
                 read += len(chunk)
+            if file_identity(before) != file_identity(os.fstat(f.fileno())):
+                raise OSError("File changed during hashing")
         return {
             "md5": md5_h.hexdigest() if md5_h is not None else "",
-            "sha256": sha_h.hexdigest() if sha_h is not None else ""
+            "sha256": sha_h.hexdigest() if sha_h is not None else "",
+            "hash_mode": "prefix" if fast_limit is not None else "full",
+            "hash_limit_bytes": fast_limit if fast_limit is not None else 0,
+            "hash_signature": repr(file_identity(before))
         }
     except Exception:
         return {
@@ -73,7 +79,8 @@ def scan_worker(file_path: Path, hash_opts: Dict) -> Optional[Dict]:
     Returns a dict to avoid Pickle serialization errors across processes.
     """
     try:
-        stats = file_path.stat()
+        with open_regular(file_path) as stream:
+            stats = os.fstat(stream.fileno())
         hashes = compute_hashes(
             str(file_path),
             md5=hash_opts.get('md5', True),
@@ -87,7 +94,10 @@ def scan_worker(file_path: Path, hash_opts: Dict) -> Optional[Dict]:
             "size_human": get_human_size(stats.st_size),
             "modified_at_epoch": stats.st_mtime,
             "md5": hashes["md5"],
-            "sha256": hashes["sha256"]
+            "sha256": hashes["sha256"],
+            "hash_mode": hashes.get("hash_mode", "unknown"),
+            "hash_limit_bytes": hashes.get("hash_limit_bytes", 0),
+            "hash_signature": hashes.get("hash_signature", "")
         }
     except Exception:
         return None
@@ -224,7 +234,12 @@ class ScanController:
                     for fn in filenames:
                         if fn.lower() in SKIP_NAMES:
                             continue
-                        files.append(Path(dirpath) / fn)
+                        candidate = Path(dirpath) / fn
+                        try:
+                            if stat.S_ISREG(candidate.lstat().st_mode):
+                                files.append(candidate)
+                        except OSError:
+                            pass
             self.file_list = files
             self._set(total=len(files), done=0, phase="hash")
 
@@ -260,7 +275,8 @@ class ScanController:
                         self._set(status="cancelled", phase="cancelled")
                         return
                     try:
-                        stats = f.stat()
+                        with open_regular(f) as stream:
+                            stats = os.fstat(stream.fileno())
                         self.results.append({
                             "name": f.name,
                             "full_path": str(f),
@@ -268,7 +284,10 @@ class ScanController:
                             "size_human": get_human_size(stats.st_size),
                             "modified_at_epoch": stats.st_mtime,
                             "md5": "",
-                            "sha256": ""
+                            "sha256": "",
+                            "hash_mode": "unknown",
+                            "hash_limit_bytes": 0,
+                            "hash_signature": repr(file_identity(stats))
                         })
                     except Exception:
                         pass
@@ -286,7 +305,7 @@ class ScanController:
                 self._set(phase="index", done=0, total=len(files))
                 kwargs = {}
                 if hashed and self.results:
-                    scan_hashes = {r["full_path"]: (r["md5"], r["sha256"])
+                    scan_hashes = {r["full_path"]: dict(r)
                                    for r in self.results if r.get("full_path")}
                     try:
                         params = inspect.signature(index_fn).parameters

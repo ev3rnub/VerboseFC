@@ -48,7 +48,7 @@ import time
 from pathlib import Path
 from typing import Callable, Dict, List, Optional
 
-from duplicates import check_group_copies
+from duplicates import check_group_copies, find_duplicate_groups
 
 
 class WatchIndexLoop:
@@ -113,6 +113,9 @@ class WatchIndexLoop:
         self._q: "queue.Queue" = queue.Queue(maxsize=self.queue_cap)
         self._lock = threading.Lock()
         self._stop = threading.Event()
+        self._revoked_roots = set()
+        self._root_versions = {}
+        self._revocation_lock = threading.RLock()
         # path -> (event_tuple, ready_at_monotonic); the settle buffer.
         self._pending: Dict[str, tuple] = {}
         self._inflight = 0          # keys taken for processing, not yet done
@@ -138,6 +141,19 @@ class WatchIndexLoop:
         """True while the consumer thread is up (mirrors FolderWatcher.is_alive)."""
         return self._worker.is_alive() and not self._stop.is_set()
 
+    def allow_root(self, watch_path: str) -> None:
+        with self._revocation_lock:
+            self._revoked_roots.discard(watch_path)
+
+    def revoke_root(self, watch_path: str) -> None:
+        """Discard buffered work and wait for any current event to finish."""
+        with self._revocation_lock:
+            self._revoked_roots.add(watch_path)
+            self._root_versions[watch_path] = self._root_versions.get(watch_path, 0) + 1
+            with self._lock:
+                self._pending = {k: v for k, v in self._pending.items()
+                                 if v[0][3] != watch_path}
+
     def stop(self) -> None:
         self._stop.set()
         self._worker.join(timeout=2.0)
@@ -157,10 +173,11 @@ class WatchIndexLoop:
         queue-machinery failures are counted, not raised — the Observer
         thread must survive this call no matter what.
         """
-        if self._stop.is_set():
+        generation = self._root_versions.get(watch_path, 0)
+        if self._stop.is_set() or watch_path in self._revoked_roots:
             return False
         try:
-            self._q.put_nowait((event_type, path, dest_path, name, watch_path))
+            self._q.put_nowait((event_type, path, dest_path, name, watch_path, generation))
             return True
         except queue.Full:
             # Queue at cap (consumer deferring a scan, or a pathological
@@ -255,11 +272,14 @@ class WatchIndexLoop:
                     ev = self._q.get_nowait()
                 except queue.Empty:
                     break
-                kind, path, dest, name, watch_path = ev
+                kind, path, dest, name, watch_path, generation = ev
+                if (watch_path in self._revoked_roots
+                        or generation != self._root_versions.get(watch_path, 0)):
+                    continue
                 key = path if dest is None else f"{path} -> {dest}"
                 if key in self._pending:
                     # Re-fire re-arms the timer (and replaces kind/dest).
-                    self._pending[key] = ((kind, path, dest, watch_path),
+                    self._pending[key] = ((kind, path, dest, watch_path, generation),
                                           time.monotonic() + self.settle)
                 elif len(self._pending) >= self.buffer_cap:
                     self.dropped += 1
@@ -267,7 +287,7 @@ class WatchIndexLoop:
                         self.drop_samples.append(f"{kind} {path}")
                     continue
                 else:
-                    self._pending[key] = ((kind, path, dest, watch_path),
+                    self._pending[key] = ((kind, path, dest, watch_path, generation),
                                           time.monotonic() + self.settle)
                 drained_any = True
 
@@ -296,7 +316,13 @@ class WatchIndexLoop:
 
     def _process(self, ev) -> None:
         """Apply one event on the consumer thread (never under the lock)."""
-        kind, src, dest, watch_path = ev
+        with self._revocation_lock:
+            if (ev[3] not in self._revoked_roots
+                    and ev[4] == self._root_versions.get(ev[3], 0)):
+                self._process_active(ev)
+
+    def _process_active(self, ev) -> None:
+        kind, src, dest, watch_path, generation = ev
         label = f"{src} -> {dest}" if dest else src
         # 1. Audit trail first: alerts keep recording everything, including
         #    alert-only folders and events whose index effect fails or is off.
@@ -314,7 +340,7 @@ class WatchIndexLoop:
                 if not self.index_enabled(watch_path):
                     return
             except Exception:
-                pass
+                return
 
         if kind in ('created', 'modified'):
             self._refresh(src)
@@ -334,12 +360,10 @@ class WatchIndexLoop:
         try:
             if not p.is_file():
                 return                                # vanished while settling
-            mtime = p.stat().st_mtime
         except OSError:
             return
         try:
-            stored = self.db.get_indexed_mtime(path)
-            if stored is not None and abs(stored - mtime) < 1e-6:
+            if indexer.is_unchanged(p):
                 self.skipped_unchanged += 1
                 return                                # skip_unchanged mtime rule
             indexer.index_file(p)
@@ -382,28 +406,14 @@ class WatchIndexLoop:
         fast-hash mode restricted to the same size — the exact group key
         duplicates.py uses.
         """
-        conn = self.db._get_connection()
-        cur = conn.cursor()
         hash_col = next((c for c in ('sha256', 'md5')
                          if (row.get(c) or '') not in ('', 'ERROR')), None)
         if hash_col is None:
             return []
-        mode = 'full'
-        if self.indexer is not None and self.indexer.fast_hash_mb > 0:
-            mode = 'fast'
-        sql = f"SELECT full_path FROM files WHERE {hash_col} = ? AND full_path <> ?"
-        params: list = [row[hash_col], path]
-        if mode == 'fast':
-            sql += " AND size_bytes = ?"
-            params.append(row['size_bytes'])
-        others = [r['full_path'] for r in cur.execute(sql, params)]
-        if not others:
-            return []
-        return [{'hash': row[hash_col], 'count': len(others) + 1,
-                 'size': row['size_bytes'], 'name': row['name'],
-                 'size_human': row.get('size_human', ''),
-                 'paths': [path] + others,
-                 'mode': mode, 'hash_col': hash_col}]
+        groups = find_duplicate_groups(
+            self.db, scope=(f"FROM files f WHERE f.{hash_col} = ?", (row[hash_col],)),
+            hash_col=hash_col)
+        return [group for group in groups if path in group['paths']]
 
     def _note_error(self, msg: str) -> None:
         self.errors += 1

@@ -22,9 +22,9 @@ door:
   * a snapshot of the old src/ is kept under staging/ FIRST, so an
     interrupted swap is repairable (restore = copy the newest backup back
     over src/);
-  * after the swap the marker stays what it was — the new files match it,
-    so the next start-up reads "✅ up to date" and the banner leaves on
-    its own.
+  * after the swap the trusted published marker is written — the new files
+    match it, so the next start-up reads "✅ up to date" and the banner
+    leaves on its own.
 
 The swap replaces files on disk, but the running process keeps its already
 imported modules — a RELAUNCH is always what actually switches the app
@@ -38,15 +38,21 @@ CLI (from src/):
     python update_apply.py --fetch-apply    # stage, gate, snapshot, swap
 """
 
+import json
 import os
 import shutil
+import stat
+import tempfile
 import time
+import unicodedata
 import urllib.error
 import urllib.request
 import zipfile
+import zlib
 from pathlib import Path
 
-from update_check import REMOTE_URL, FETCH_TIMEOUT_S, fetch_remote, src_fingerprint
+from update_check import (REMOTE_URL, FETCH_TIMEOUT_S, fetch_remote,
+                          runtime_payload_files, src_fingerprint)
 
 # The one switch for this whole module: with VERBOSEFC_AUTO_UPDATE=0 (or
 # false/off) nothing is ever fetched — neither the marker nor a bundle.
@@ -67,6 +73,9 @@ STAGING_ROOT = None                  # resolved per call; see _staging_dir
 # "downloading…" before giving up; see docs 02 (same spirit as the scan
 # progress loop, with a bound)
 POLL_BUDGET = 150
+MAX_ARCHIVE_MEMBERS = 10_000
+MAX_ARCHIVE_MEMBER_BYTES = 32 * 1024 * 1024
+MAX_ARCHIVE_EXPANDED_BYTES = 256 * 1024 * 1024
 
 
 # ---------------------------------------------------------------- helpers
@@ -88,42 +97,83 @@ def _fresh_staging(tag: str) -> Path:
     return d
 
 
-def _safe_extract(zf: zipfile.ZipFile, dest: Path):
+def _safe_extract(zf: zipfile.ZipFile, dest: Path, *,
+                  max_members=MAX_ARCHIVE_MEMBERS,
+                  max_member_bytes=MAX_ARCHIVE_MEMBER_BYTES,
+                  max_expanded_bytes=MAX_ARCHIVE_EXPANDED_BYTES):
     """Unpack with the door closed: files only, no traversal, no links.
 
-    Guards: absolute members, ..-escapes, symlink/symlink-target flags,
-    and anything landing OUTSIDE dest (deflate bombs are caught by the
-    size cap in fetch_bundle, not here). A member that cannot be
+    Guards: noncanonical/escaping paths, links/devices, duplicate aliases,
+    member count, per-file and aggregate expansion. Metadata is preflighted,
+    then actual output is counted BEFORE writing every bounded chunk; ZIP
+    headers are not trusted to describe the stream. A member that cannot be
     represented safely aborts the WHOLE extract (nothing partial survives),
     raising RuntimeError — a bundle that needs weird paths is not a
     source bundle, and refusing is the correct answer either way.
     """
-    dest = dest.resolve()
-    tmp = dest.parent / (dest.name + "_tmp")
-    if tmp.exists():
-        shutil.rmtree(tmp)
+    if any(not isinstance(limit, int) or limit < 0 for limit in (
+            max_members, max_member_bytes, max_expanded_bytes)):
+        raise ValueError("archive budgets must be nonnegative integers")
+    dest = Path(dest).absolute()
+    tmp = Path(tempfile.mkdtemp(prefix=dest.name + "_tmp_", dir=dest.parent))
     try:
-        tmp.mkdir(parents=True)
-        for m in zf.infolist():
-            if m.is_dir():
-                continue
+        members = zf.infolist()
+        if len(members) > max_members:
+            raise RuntimeError("archive member-count budget exceeded")
+        declared_total = 0
+        seen = set()
+        for m in members:
             name = m.filename
-            if name.startswith(("/", "\\")) or ".." in name.split("/") \
-                    or ".." in name.split("\\"):
+            parts = name.rstrip("/").split("/")
+            if not name or name.startswith(("/", "\\")) or "\\" in name \
+                    or any(part in ("", ".", "..") or ":" in part for part in parts) \
+                    or getattr(m, "orig_filename", name) != name:
                 raise RuntimeError(f"unsafe zip member: {name}")
-            if m.create_system == 3 and (m.external_attr >> 16) & 0o170000 in (
-                    0o120000, 0o104000):       # Linux-mode symlink / link target
-                raise RuntimeError(f"symlink member refused: {name}")
-            out = tmp / name
-            try:
-                out_rel = out.relative_to(tmp)   # catches "./x" and "../x"
-            except ValueError:
-                raise RuntimeError(f"escaping zip member: {name}")
-            if out_rel != Path(name) and not str(out_rel).startswith("."):
-                raise RuntimeError(f"escaping zip member: {name}")
+            kind = stat.S_IFMT(m.external_attr >> 16)
+            if kind not in (0, stat.S_IFREG, stat.S_IFDIR):
+                raise RuntimeError(f"symlink or special member refused: {name}")
+            if (kind == stat.S_IFDIR and not m.is_dir()) or (
+                    kind == stat.S_IFREG and m.is_dir()):
+                raise RuntimeError(f"inconsistent zip member type: {name}")
+            alias = unicodedata.normalize("NFC", name.rstrip("/")).casefold()
+            if alias in seen:
+                raise RuntimeError(f"duplicate zip member: {name}")
+            seen.add(alias)
+            if m.file_size < 0 or m.file_size > max_member_bytes:
+                raise RuntimeError(f"archive per-member expanded-byte budget exceeded: {name}")
+            if m.is_dir() and m.file_size:
+                raise RuntimeError(f"nonempty directory member refused: {name}")
+            declared_total += m.file_size
+            if declared_total > max_expanded_bytes:
+                raise RuntimeError("archive aggregate expanded-byte budget exceeded")
+        expanded_total = 0
+        for m in members:
+            out = tmp / m.filename
+            if m.is_dir():
+                out.mkdir(parents=True, exist_ok=True)
+                continue
             out.parent.mkdir(parents=True, exist_ok=True)
-            with zf.open(m) as src, open(out, "wb") as sink:
-                shutil.copyfileobj(src, sink)
+            member_bytes = 0
+            with zf.open(m) as src, open(out, "xb") as sink:
+                while True:
+                    # One extra byte detects overflow without materializing
+                    # an arbitrarily large chunk from a lying member.
+                    read_size = min(65536, max_member_bytes - member_bytes + 1,
+                                    max_expanded_bytes - expanded_total + 1)
+                    chunk = src.read(read_size)
+                    if not chunk:
+                        break
+                    member_bytes += len(chunk)
+                    expanded_total += len(chunk)
+                    if member_bytes > max_member_bytes:
+                        raise RuntimeError("archive streamed per-member expanded-byte budget exceeded")
+                    if expanded_total > max_expanded_bytes:
+                        raise RuntimeError("archive streamed aggregate expanded-byte budget exceeded")
+                    if member_bytes > m.file_size:
+                        raise RuntimeError("archive member exceeds its declared size")
+                    sink.write(chunk)
+            if member_bytes != m.file_size:
+                raise RuntimeError("archive member does not match its declared size")
         tmp.rename(dest)               # whole bundle, or nothing, becomes visible
     except Exception:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -133,7 +183,10 @@ def _safe_extract(zf: zipfile.ZipFile, dest: Path):
 # ------------------------------------------------------------------ fetch
 
 def fetch_bundle(staging, url=None, max_bytes=80 * 1024 * 1024,
-                 timeout_s: float = 60.0):
+                 timeout_s: float = 60.0, *,
+                 max_members=MAX_ARCHIVE_MEMBERS,
+                 max_member_bytes=MAX_ARCHIVE_MEMBER_BYTES,
+                 max_expanded_bytes=MAX_ARCHIVE_EXPANDED_BYTES):
     """Download + unpack the published bundle into staging.
 
     Returns (target_root, message, None) on success — target_root is the
@@ -142,6 +195,13 @@ def fetch_bundle(staging, url=None, max_bytes=80 * 1024 * 1024,
     """
     url = url or BUNDLE_URL
     zip_path = Path(staging) / "repo.zip"
+    unzipped = Path(staging) / "unzipped"
+
+    def refuse(reason):
+        zip_path.unlink(missing_ok=True)
+        shutil.rmtree(unzipped, ignore_errors=True)
+        return None, None, reason
+
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "VerboseFC update-apply"})
         with urllib.request.urlopen(req, timeout=timeout_s) as resp:
@@ -149,12 +209,12 @@ def fetch_bundle(staging, url=None, max_bytes=80 * 1024 * 1024,
             # only a REAL non-200 status (or a raised error) means failure.
             status = getattr(resp, "status", None)
             if status is not None and status != 200:
-                return None, None, f"bundle fetch failed (HTTP {status})"
+                return refuse(f"bundle fetch failed (HTTP {status})")
             # stream + cap: a lying Content-Length or a lying body both die
             hdrs = getattr(resp, "headers", None)
             total = int((hdrs.get("Content-Length") if hdrs else None) or 0)
             if total > max_bytes:
-                return None, None, f"bundle too big by header ({total} bytes)"
+                return refuse(f"bundle too big by header ({total} bytes)")
             written = 0
             with open(zip_path, "wb") as sink:
                 while True:
@@ -163,25 +223,29 @@ def fetch_bundle(staging, url=None, max_bytes=80 * 1024 * 1024,
                         break
                     written += len(chunk)
                     if written > max_bytes:
-                        return None, None, "bundle exceeded the size cap"
+                        raise RuntimeError("bundle exceeded the size cap")
                     sink.write(chunk)
+    except RuntimeError as exc:
+        return refuse(str(exc))
     except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
-        return None, None, f"bundle fetch failed ({type(exc).__name__})"
+        return refuse(f"bundle fetch failed ({type(exc).__name__})")
     if not zipfile.is_zipfile(zip_path):
-        return None, None, "downloaded bundle is not a zip file"
-    unzipped = Path(staging) / "unzipped"
+        return refuse("downloaded bundle is not a zip file")
     try:
         with zipfile.ZipFile(zip_path) as zf:
-            _safe_extract(zf, unzipped)
-    except (RuntimeError, zipfile.BadZipFile) as exc:
-        return None, None, f"bundle refused (unsafe or broken archive: {exc})"
+            _safe_extract(zf, unzipped, max_members=max_members,
+                          max_member_bytes=max_member_bytes,
+                          max_expanded_bytes=max_expanded_bytes)
+    except (RuntimeError, zipfile.BadZipFile, OSError, ValueError,
+            NotImplementedError, EOFError, zlib.error) as exc:
+        return refuse(f"bundle refused (unsafe or broken archive: {exc})")
     root = unzipped
     if not (root / "src").is_dir():
         guess = root / ARCHIVE_PREFIX
         if (guess / "src").is_dir():
             root = guess
         else:
-            return None, None, "unpacked bundle has no src/ to install"
+            return refuse("unpacked bundle has no src/ to install")
     return root, f"bundle staged at {Path(staging).as_posix()}", None
 
 
@@ -190,21 +254,19 @@ def fetch_bundle(staging, url=None, max_bytes=80 * 1024 * 1024,
 def _swap_tree(src_dir: Path, dest_dir: Path) -> None:
     """Replace the contents of dest_dir with those of src_dir (file-level).
 
-    Directory entries inside an old bundle (empty dirs, caches) disappear —
-    the live src/ ends byte-identical to the staged candidate, which is
-    exactly what makes the NEXT fingerprint comparison trustworthy again.
+    Install exactly the canonical runtime payload authenticated by the gate.
+    Tests, caches and untrusted archive release metadata never get copied.
     """
-    for junk in dest_dir.rglob("__pycache__"):
-        if junk.is_dir():
-            shutil.rmtree(junk, ignore_errors=True)
+    payload = runtime_payload_files(src_dir)
     for item in dest_dir.iterdir():
         if item.is_dir() and not item.is_symlink():
             shutil.rmtree(item)
         else:
             item.unlink()
-    # dest still EXISTS (emptied, not removed) — copytree needs dirs_exist_ok
-    # or every healthy swap dies with FileExistsError before it starts.
-    shutil.copytree(src_dir, dest_dir, dirs_exist_ok=True)
+    for rel in payload:
+        target = dest_dir / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src_dir / rel, target)
 
 
 def update_apply(staging, app_root, action, marker,
@@ -273,14 +335,19 @@ def update_apply(staging, app_root, action, marker,
                      "Nothing was changed on this machine.", why)
 
     cand = staged_bundle / "src"
-    got = src_fingerprint(cand)
+    try:
+        got = src_fingerprint(cand)
+        installed = src_fingerprint(src_dir)
+    except (OSError, ValueError) as exc:
+        return _fail("the runtime payload could not be safely verified; "
+                     "nothing was installed.", str(exc))
     if not want:
         return _fail("the published release could not be reached, so there "
                      "is nothing trustworthy to compare the download "
                      "against — installing unverifiable code would be a "
                      "mistake waiting to happen, so nothing was installed.",
                      "no way to cross-check")
-    if not got or got == src_fingerprint(src_dir):
+    if not runtime_payload_files(cand) or got == installed:
         return _fail("the fetched bundle holds no (or exactly the same) "
                      "program files as this machine — nothing newer "
                      "arrived, so nothing was swapped.", "nothing newer")
@@ -308,7 +375,11 @@ def update_apply(staging, app_root, action, marker,
     try:
         shutil.copytree(src_dir, snap)
         _swap_tree(cand, src_dir)
-    except OSError as exc:
+        (src_dir / "RELEASE.json").write_text(
+            json.dumps(marker, indent=2) + "\n", encoding="utf-8")
+        if src_fingerprint(src_dir) != want:
+            raise OSError("installed runtime payload failed verification")
+    except (OSError, ValueError) as exc:
         # interrupted mid-swap: src/ may now be HALF old / half new, and
         # staging — with the complete src_before_* snapshot — must survive
         # so the helper can restore or re-try. This message is deliberately

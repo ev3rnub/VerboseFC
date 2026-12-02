@@ -84,7 +84,7 @@ def time_range_bounds(choice: str, now: float = None):
         return start.timestamp(), now
     if choice == "Yesterday":
         start = (dt - timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
-        return start.timestamp(), start + timedelta(days=1) - timedelta(microseconds=1)
+        return start.timestamp(), (start + timedelta(days=1) - timedelta(microseconds=1)).timestamp()
     if choice == "This year":
         return dt.replace(month=1, day=1).timestamp(), now
     return None, None
@@ -129,7 +129,7 @@ class SavedSearchStore:
         name, query = name.strip(), query.strip()
         if not name or not query:
             raise VplError("save: name and query are both required")
-        parse_vpl(query)  # reject invalid pipelines at save time
+        parse_vpl(query, self.db)  # validate ingestion/custom fields too
         cur = self.db._get_connection().cursor()
         cur.execute(
             'INSERT INTO saved_searches (name, query, time_range, schedule_minutes, created_at) '
@@ -172,7 +172,7 @@ class SavedSearchStore:
     def run_saved(self, saved: dict) -> dict:
         """Run one saved search now. Returns a run record dict (not stored)."""
         try:
-            stages = parse_vpl(saved['query'])
+            stages = parse_vpl(saved['query'], self.db)
             lo, hi = time_range_bounds(saved.get('time_range') or 'Any time')
             stages = add_time_range(stages, lo, hi)
             res = run_vpl(self.db, stages)

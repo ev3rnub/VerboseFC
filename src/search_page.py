@@ -13,6 +13,7 @@ import time as _time
 from datetime import datetime
 
 import pandas as pd
+from display_safety import literal_markdown
 import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
@@ -299,7 +300,7 @@ def _field_sidebar(db, out: dict):
         st.caption(field)
         for v, n in counts:
             label = f"{v or '(none)'}  {n}"
-            st.button(label, key=f"drill_{field}_{v}", width='stretch',
+            st.button(literal_markdown(label), key=f"drill_{field}_{v}", width='stretch',
                       on_click=_append_to_query, args=(field, v))
     st.divider()
     st.markdown("**INTERESTING FIELDS**")
@@ -339,7 +340,15 @@ def _match_snippet(text, terms, radius=PREVIEW_RADIUS):
         snippet = '…' + snippet
     if end < len(text):
         snippet = snippet + '…'
-    return rx.sub(lambda m: f'**{m.group(0)}**', snippet)
+    # Escape source text before adding only our own emphasis delimiters.
+    chunks = []
+    pos = 0
+    for hit in rx.finditer(snippet):
+        chunks.append(literal_markdown(snippet[pos:hit.start()]))
+        chunks.append(f'**{literal_markdown(hit.group(0))}**')
+        pos = hit.end()
+    chunks.append(literal_markdown(snippet[pos:]))
+    return ''.join(chunks)
 
 
 def _page_previews(db, page_df, terms):
@@ -373,11 +382,11 @@ def _page_previews(db, page_df, terms):
 def _export_payloads(df):
     """(csv, json) bytes for the same result rows.
 
-    `orient='records'` makes the JSON file the same row set as the CSV (one
-    object per row, NaN -> null), so the export pair beside every result
-    table always downloads the same rows (asserted in test_regressions).
+    JSON preserves raw values (one object per row, NaN -> null); CSV carries
+    the same rows with formula-leading strings neutralized for spreadsheets.
     """
-    return (df.to_csv(index=False).encode('utf-8'),
+    from display_safety import spreadsheet_csv
+    return (spreadsheet_csv(df),
             df.to_json(orient='records', indent=2).encode('utf-8'))
 
 
@@ -448,10 +457,9 @@ def _events_tab(db, out: dict):
             with c1:
                 st.caption(_fmt_epoch(r.get('modified_at_epoch')))
             with c2:
-                st.markdown(f"**{r['name']}** &nbsp;·&nbsp; {r.get('size_human', '')} "
-                            f"&nbsp;·&nbsp; `{r.get('extension', '')}` "
-                            f"&nbsp;·&nbsp; {r.get('file_category', '')}")
-                st.caption(path or r['name'])
+                st.text(f"{r['name']} · {r.get('size_human', '')} "
+                        f"· {r.get('extension', '')} · {r.get('file_category', '')}")
+                st.text(path or r['name'])
             with st.expander("▸"):
                 file_id = r.get('id')
                 file_tags = db.tags_for(int(file_id)) if file_id is not None else []
@@ -602,7 +610,7 @@ def _scheduled_tab(db, store: SavedSearchStore, out: dict):
     if not saved:
         st.info("No saved searches yet. Run a query, then save it above.")
     for s in saved:
-        with st.expander(f"🔖 {s['name']} — `{s['query'][:70]}`"):
+        with st.expander(literal_markdown(f"🔖 {s['name']} — {s['query'][:70]}")):
             st.caption(f"time range: {s['time_range']}")
             c1, c2, c3, c4 = st.columns([2, 1, 1, 1])
             with c1:
@@ -651,7 +659,7 @@ def _scheduled_tab(db, store: SavedSearchStore, out: dict):
     for r in runs[:5]:
         if r['top_rows']:
             import json
-            with st.expander(f"Top matches — {r['name']} ({r['result_count']})"):
+            with st.expander(literal_markdown(f"Top matches — {r['name']} ({r['result_count']})")):
                 st.dataframe(pd.DataFrame(json.loads(r['top_rows'])),
                              width='stretch', hide_index=True)
 

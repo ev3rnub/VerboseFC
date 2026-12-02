@@ -1,5 +1,6 @@
 {
   "version": "2026-12-02",
-  "fingerprint": "54c8bfd39efadf22",
-  "notes": "update-apply v1: the update warning became actionable — a button under it stages, verifies (bundle must pair with this marker) and installs the published release, with a snapshot kept of the old src/. Git clones stay on git pull + --bump."
+  "fingerprint": "8c0f0af4c9c8123cdb36cfb3f678731f4aa968ce174beaa5c8fde5a600e8d9e9",
+  "fingerprint_format": "sha256-manifest-v1",
+  "notes": "Resolve December 2 correctness/security findings; harden file operations, indexing, parser isolation, updates, watching and search exports; restore modern 7z extraction."
 }

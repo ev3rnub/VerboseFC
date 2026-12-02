@@ -21,6 +21,7 @@ def seed(db, path, size, md5, sha256, content="quarterly report"):
     db.insert_file(dict(
         name=os.path.basename(path), full_path=path, size_bytes=size,
         size_human=f"{size} B", md5=md5, sha256=sha256,
+        hash_mode="full", hash_limit_bytes=0,
         extension=os.path.splitext(path)[1],
         file_type="application/octet-stream", file_category="data",
         created_at_epoch=time.time(), modified_at_epoch=time.time(),
