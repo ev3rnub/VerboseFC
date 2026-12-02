@@ -1,5 +1,5 @@
 {
-  "version": "2026-12-01",
-  "fingerprint": "5af60efdf834386a",
-  "notes": "update-check v1: the app can now notice a stale copy (fingerprint + marker)."
+  "version": "2026-12-02",
+  "fingerprint": "54c8bfd39efadf22",
+  "notes": "update-apply v1: the update warning became actionable — a button under it stages, verifies (bundle must pair with this marker) and installs the published release, with a snapshot kept of the old src/. Git clones stay on git pull + --bump."
 }

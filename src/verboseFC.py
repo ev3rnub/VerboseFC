@@ -22,7 +22,9 @@ from search_engine import SearchEngine, create_search_engine
 from scan_runner import ScanController, get_human_size
 from file_actions import (open_path, reveal_path, move_to_trash, backup_move,
                         duplicate_mover_targets, move_files_out, picker_options)
-from update_check import start_update_check, snapshot_update_check
+from update_check import start_update_check, snapshot_update_check, MARKER_PATH
+from update_apply import (UPDATE_ENABLED, POLL_BUDGET, make_staging,
+                         start_update_apply, snapshot_update_apply, reset_update_apply)
 from watcher import FolderWatcher
 from watch_indexer import WatchIndexLoop
 from saved_searches import SavedSearchStore
@@ -338,6 +340,58 @@ def main():
                 _uc_r = _uc["result"]
                 if _uc_r["status"] == "differs":
                     st.warning(_uc_r["message"])
+                    # The warning becomes actionable here. Nothing is
+                    # fetched until the button is pressed; the download then
+                    # runs on a daemon worker (never on the ScriptRunner,
+                    # same rule as the update-check fetch), and the bundle
+                    # is fingerprint-verified against the marker BEFORE any
+                    # file is swapped, with a snapshot of the old src/ kept
+                    # first. Polling while busy is bounded (POLL_BUDGET),
+                    # and the swap only replaces files on disk: RELAUNCH
+                    # is what switches the app onto the new code — this
+                    # tool moves people's file lists on every rerun, and
+                    # that must never run against memory left over from
+                    # before a swap.
+                    _ua = snapshot_update_apply()
+                    if _ua["state"] == "busy":
+                        st.caption("⏳ Downloading and verifying the newer release…")
+                        st.session_state.setdefault("_ua", {"loops": 0})
+                        st.session_state["_ua"]["loops"] += 1
+                        if st.session_state["_ua"]["loops"] < POLL_BUDGET:
+                            time.sleep(0.4)
+                            st.rerun()
+                        else:
+                            st.error("The download did not finish in time — "
+                                     "nothing was changed. A slow connection can "
+                                     "take over a minute: press the button again "
+                                     "to start a fresh attempt.")
+                    elif _ua["result"]:
+                        _ua_r = _ua["result"]
+                        if _ua_r["changed"]:
+                            st.success(_ua_r["message"])
+                        else:
+                            st.error(_ua_r["message"])
+                        if st.button("↺ Clear this update result",
+                                     key="update_apply_reset", width='stretch'):
+                            # Clearing rebuilds the buttons next rerun (the
+                            # keyed widgets below must not exist while their
+                            # keys keep a stale value — and a retry always
+                            # gets fresh staging, never the leftovers).
+                            reset_update_apply()
+                            st.session_state["_ua"] = {"loops": 0}
+                            st.rerun()
+                    elif not UPDATE_ENABLED:
+                        st.caption("Automatic updates are switched off for this "
+                                   "deployment (VERBOSEFC_AUTO_UPDATE is off).")
+                    elif st.button("⬇️ Fetch and install the newer release",
+                                   key="update_apply_fetch", type="primary",
+                                   width='stretch'):
+                        start_update_apply(
+                            make_staging("session"),
+                            Path(MARKER_PATH).parent.parent, "apply",
+                            _uc_r.get("remote") or {})
+                        st.session_state["_ua"] = {"loops": 0}
+                        st.rerun()
                 elif _uc_r["status"] == "same":
                     st.caption("✅ Up to date — this copy matches the "
                                f"published release (v{_uc_r['version']}).")

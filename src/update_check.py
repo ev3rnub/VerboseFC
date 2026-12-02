@@ -113,7 +113,9 @@ def fetch_remote(source, timeout_s: float = FETCH_TIMEOUT_S) -> dict | None:
         req = urllib.request.Request(
             s, headers={"User-Agent": "VerboseFC update-check"})
         with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-            if getattr(resp, "status", 200) != 200:
+            # file:// answers with status None — only a real non-200 fails
+            status = getattr(resp, "status", None)
+            if status is not None and status != 200:
                 return None
             marker = json.loads(resp.read().decode("utf-8"))
             return marker if isinstance(marker, dict) else None
@@ -153,10 +155,12 @@ def check_update(marker_path, remote_source,
         differs = fp_l != fp_r
     if not differs:
         return {"status": "same", "version": remote.get("version", "?"),
+                "remote": dict(remote),
                 "message": ""}
     notes = str(remote.get("notes", "")).strip()
     return {"status": "differs",
             "version": remote.get("version", "?"),
+            "remote": dict(remote),
             "message": ("**Your copy is not the latest release.** The "
                         "published version is newer — its program files "
                         f"differ from yours (here {fp_l[:8]}…, there "

@@ -59,13 +59,24 @@ path — created/modified/deleted/moved, skip-unchanged rule, debounce re-arm �
 and burst path — scan-active deferral, queue overflow/drain, alert-only
 folder). `bash run_tests.sh` runs every file with one command.
 
-Since the update-check feature the count is **thirteen**: `test_update_check.py`
+Since the update-check feature the count is **fourteen**: `test_update_check.py`
 covers `update_check.py` (fingerprint reaction, marker fetch from path/URL/
-timeout, `check_update` statuses, the once-per-process daemon-thread state). Its
-last check fails the whole suite when `src/RELEASE.json` goes STALE — changed
-shipped code without a bumped marker is caught by the next test run:
-`python src/update_check.py --bump` rewrites the marker; run it whenever a
-commit changes shipped `src/` files.
+timeout, `check_update` statuses, the once-per-process daemon-thread state);
+`test_update_apply.py` covers `update_apply.py` (safe-extract guards — traversal,
+symlink and mixed archives abort whole extracts; fetch caps and shape refusals;
+the marker↔bundle pairing gate in both directions; the git-clone refusal; the
+staging cleanup policy including the died-swap exception; and the UI-side worker
+state — never two workers, results land in the snapshot, Clear retires stale
+results). It runs entirely offline: fake bundles arrive as `file://` URLs, and
+`STAGING_ROOT`/`BUNDLE_URL`/`REMOTE_URL` are patched per run, so the suite
+touches neither GitHub nor the real `~/verbosefc_updates`. The manual CLI
+equivalent (from `src/`): `python update_apply.py --status | --fetch |
+--fetch-apply`. Its last-check cousin: `test_update_check.py` fails the whole
+suite when `src/RELEASE.json` goes STALE — changed shipped code without a
+bumped marker is caught by the next test run: `python src/update_check.py
+--bump` rewrites the marker; run it whenever a commit changes shipped `src/`
+files (the marker declares what the bundle must be verified against, so a
+stale marker blocks everyone's Update button, not just the tests).
 
 When changing engine code, at minimum run `test_vpl.py`, `test_ingestion.py`,
 `test_saved.py`, `test_regressions.py`, `test_integration.py` and `test_fileops.py`

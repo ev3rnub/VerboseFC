@@ -25,7 +25,8 @@ src/
 ├── enhanced_features.py  # SearchHistory
 ├── ux_enhancements.py    # SearchSuggestions, SearchFeedback
 ├── db_stats.py           # collect_db_stats for the Database tab
-├── update_check.py       # release-freshness check: src fingerprint + published-marker fetch (daemon thread)
+├── update_check.py       # release-freshness check: src fingerprint + published-marker fetch (daemon thread); its result carries the fetched remote marker for update_apply
+├── update_apply.py       # the Update button: staged bundle fetch gated on marker↔bundle pairing, then a snapshotted src/ swap (daemon thread; refuses git clones; VERBOSEFC_AUTO_UPDATE=0 disables fetching entirely)
 └── test_*.py             # plain-script test suites (see 06-testing-dev.md)
 ```
 
