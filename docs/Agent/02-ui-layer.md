@@ -88,11 +88,17 @@ Cold-start hydration (L539–548): no `scan_results` but DB has files → load
 (`ValueError` on mixed Windows drives → skip).
 Sub-tabs `["📄 File List", "👯 Duplicates", "🌳 Tree View"]`.
 - File List: `st.dataframe(df, width='stretch')` + "Download CSV Report";
-  "🗂 File Actions" selectbox + **📂 Open file** / **📍 Reveal in Finder / Explorer**
+  a **Filter the file list** text (`file_list_filter`) + the capped option list
+  produced by `file_actions.picker_options` (cap 200, whole-index Python-side
+  search, current picks kept) feed BOTH pickers — a React picker that received
+  the whole index raw died with a frontend JS stack overflow on a six-figure
+  index, so options are capped + filtered before the widget ever sees them.
+  "🗂 File Actions" selectbox (`file_reveal_pick`) + **📂 Open file** / **📍 Reveal in Finder / Explorer**
   (single file; the buttons disappear until one is picked). Below that, the
   **🧹 Move / Delete Selected Files** section: action radio (Trash / backup folder,
   `mover_action`), optional backup-folder text (`mover_backup`, default
-  `~/verbosefc_backups`), `st.multiselect` over `df['full_path']` (`mover_files`),
+  `~/verbosefc_backups`), `st.multiselect` over the capped + filtered view of
+  `df['full_path']` (`mover_files`),
   confirm checkbox (`mover_confirm`) and **🚚 Apply to selected files** (`mover_apply`,
   disabled until both tick and non-empty selection). Apply runs
   `file_actions.move_files_out` (Trash or `backup_move`; one bad file never aborts

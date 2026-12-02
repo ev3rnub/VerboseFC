@@ -18,7 +18,7 @@ import tempfile
 from pathlib import Path
 
 from db import SearchDatabase
-from file_actions import move_files_out
+from file_actions import move_files_out, picker_options
 from indexer import FileIndexer
 
 FAILURES = []
@@ -102,6 +102,39 @@ def main():
           repr(paths_left))
     check('index keeps a file that is still on disk',
           any(p.endswith('still_here.txt') for p in paths_left), repr(paths_left))
+
+    # --- 7. picker_options: the cap + filter behind the file pickers -------
+    # React widgets receive EVERY option in the browser and render it, so
+    # the File List pickers now get a capped + filtered Python-side view of
+    # the index: six-figure option lists overflowed the frontend JS stack
+    # (RangeError: Maximum call stack size exceeded) and killed the section.
+    whole = ['/root/f%06d.txt' % i for i in range(250_000)]
+
+    shown, note = picker_options(whole, '')
+    check('capped default + count in the note',
+          len(shown) == 200 and shown == whole[:200] and note and '250000' in note,
+          f'{len(shown)} opts, note={note!r}')
+
+    small = ['/root/a.txt', '/root/b.txt']
+    shown, note = picker_options(small, '')
+    check('small list passes through untouched', shown == small and note is None)
+
+    needle = whole[-1]  # a path far beyond the capped prefix
+    shown, note = picker_options(whole, needle)
+    check('filter matches reach past the capped prefix',
+          shown == [needle] and note is None, repr(shown[:3]))
+
+    shown, _ = picker_options(['/Root/Quarterly.PDF', '/root/other.txt'], 'quarterly')
+    check('filter is case-insensitive', shown == ['/Root/Quarterly.PDF'], repr(shown))
+
+    shown, note = picker_options(whole, 'f0')
+    check('too many matches stay capped with a note',
+          len(shown) == 200 and note and 'Keep typing' in note, repr(note))
+
+    picked = whole[123_456]
+    shown, _ = picker_options(whole, 'zzz-nothing-matches', keep=[picked])
+    check('a pick stays selectable when the filter stops matching it',
+          shown == [picked], repr(shown))
 
     db.close()
     print()

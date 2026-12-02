@@ -35,6 +35,56 @@ def duplicate_mover_targets(group_paths, keeper_path):
     return [p for p in group_paths if p != keeper_path], None
 
 
+PICKER_OPTION_CAP = 200
+
+
+def picker_options(options, filter_text, keep=(), cap=PICKER_OPTION_CAP):
+    """Cap + filter the option list handed to the File List pickers.
+
+    The multiselect and selectbox are React widgets: Streamlit ships every
+    option to the browser and renders it, so the whole-index path list must
+    NOT be passed through raw — with a whole-archive index (six-figure file
+    counts) the widget dies in the frontend with a JavaScript stack overflow
+    and the picker becomes unusable. Search therefore runs in Python over
+    the FULL list and only its matches — capped at `cap` — reach the widget.
+
+    options:     every indexed path (may be huge)
+    filter_text: case-insensitive substring; empty offers the first `cap`
+                 paths so the default view stays usable
+    keep:        currently-selected paths — always kept in the result even
+                 when the filter no longer matches them, because a keyed
+                 widget whose session-state value left its options raises on
+                 the next rerun, and a pick must survive typing a filter
+    cap:         how many options the widget may render
+
+    Returns (options_for_widget, note_or_None).
+    """
+    needle = (filter_text or "").strip().lower()
+    if needle:
+        matches = [p for p in options if needle in p.lower()]
+        if len(matches) > cap:
+            note = (f"{len(matches)} indexed paths contain “{filter_text.strip()}” — "
+                    f"showing the first {cap}. Keep typing to narrow the search.")
+            shown = matches[:cap]
+        elif not matches:
+            note = f"No indexed path contains “{filter_text.strip()}”."
+            shown = []
+        else:
+            note = None
+            shown = matches
+    elif len(options) > cap:
+        shown = list(options[:cap])
+        note = (f"Showing the first {cap} of {len(options)} indexed files — "
+                "type part of a path above to search the whole index.")
+    else:
+        shown = list(options)
+        note = None
+    for p in keep:
+        if p not in shown:
+            shown.insert(0, p)
+    return shown, note
+
+
 def move_files_out(file_paths, action, backup_root=None, scan_root=None):
     """Move a batch of user-picked files out of the way in one pass.
 

@@ -21,7 +21,7 @@ from indexer import FileIndexer
 from search_engine import SearchEngine, create_search_engine
 from scan_runner import ScanController, get_human_size
 from file_actions import (open_path, reveal_path, move_to_trash, backup_move,
-                        duplicate_mover_targets, move_files_out)
+                        duplicate_mover_targets, move_files_out, picker_options)
 from watcher import FolderWatcher
 from watch_indexer import WatchIndexLoop
 from saved_searches import SavedSearchStore
@@ -528,7 +528,29 @@ def main():
                 st.divider()
                 st.subheader("🗂 File Actions")
                 options = df['full_path'].tolist()
-                selected = st.selectbox("Choose a file to open or reveal", options, index=None,
+                # The pickers below are React widgets that receive EVERY
+                # option in the browser and render it: feeding them the
+                # whole index raw (a whole-archive index runs into the six
+                # figures) overflowed the JS stack and killed the section.
+                # Search therefore runs server-side over the full index via
+                # the filter box, and only its first matches — plus the
+                # current picks, which must stay valid options until the
+                # user deselects them — reach the widgets.
+                file_filter = st.text_input(
+                    "Filter the file list", key="file_list_filter",
+                    placeholder="Type part of a path to search every indexed file…",
+                    help="The pickers below can only show a limited number of "
+                         "files at a time; this search covers the whole index, "
+                         "so a file outside the visible part of the list can "
+                         "still be found and picked.")
+                _keeps = set(st.session_state.get('mover_files', ()))
+                if st.session_state.get('file_reveal_pick'):
+                    _keeps.add(st.session_state['file_reveal_pick'])
+                pick_opts, pick_note = picker_options(options, file_filter, keep=_keeps)
+                if pick_note:
+                    st.caption(pick_note)
+                selected = st.selectbox("Choose a file to open or reveal", pick_opts,
+                                        index=None, key="file_reveal_pick",
                                         placeholder="Search the list…")
                 if selected:
                     col1, col2 = st.columns(2)
@@ -575,10 +597,16 @@ def main():
                              "then the originals are removed."
                     )
 
-                # The list can run into the six figures; a searchable picker
-                # beats a plain scroll list once the index grows past a screenful.
+                # Same capped + filtered view as the picker above (one
+                # filter box serves both). The list can run into the six
+                # figures, which is exactly why the widget may not receive
+                # it raw; the picks-remain-options guard inside
+                # picker_options keeps a selected file selectable while
+                # the filter stops matching it.
+                mv_opts, _mv_note = picker_options(
+                    options, file_filter, keep=st.session_state.get('mover_files', ()))
                 mv_files = st.multiselect(
-                    "Files to move or delete", options, key="mover_files",
+                    "Files to move or delete", mv_opts, key="mover_files",
                     placeholder="Search the list, then pick the files to act on…")
 
                 # Same guard as the Duplicates section: the Apply button sits
