@@ -33,6 +33,7 @@ CSV+JSON `st.download_button` pair beside every result table; `_page_previews`
 | checkbox | "Persistent Index" | True | chooses DB path (below) |
 | expander | "🔐 Hashing Options" | closed | `Compute MD5` True, `Compute SHA256` True, `Fast hashing (first 1 MB only)` False |
 | button | "Scan & Index Directory" (primary) | — | `disabled=_scan_is_running()` |
+| checkbox | "Check GitHub for a newer release" `update_check_on` | True | section below the scan button; when ticked, `start_update_check()` (once per process start) and the snapshot is polled every rerun — same shape as the scan-progress loop. `differs` ⇒ `st.warning`; `same`/`unreachable`/`no_marker` ⇒ captions only. The fetch runs on the daemon thread, so the ScriptRunner never waits on the network. |
 
 `get_resolved_path(p)` (L250): `""`→cwd; `expanduser`+`expandvars`; `.resolve()`.
 

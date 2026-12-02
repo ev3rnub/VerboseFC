@@ -59,6 +59,14 @@ path — created/modified/deleted/moved, skip-unchanged rule, debounce re-arm �
 and burst path — scan-active deferral, queue overflow/drain, alert-only
 folder). `bash run_tests.sh` runs every file with one command.
 
+Since the update-check feature the count is **thirteen**: `test_update_check.py`
+covers `update_check.py` (fingerprint reaction, marker fetch from path/URL/
+timeout, `check_update` statuses, the once-per-process daemon-thread state). Its
+last check fails the whole suite when `src/RELEASE.json` goes STALE — changed
+shipped code without a bumped marker is caught by the next test run:
+`python src/update_check.py --bump` rewrites the marker; run it whenever a
+commit changes shipped `src/` files.
+
 When changing engine code, at minimum run `test_vpl.py`, `test_ingestion.py`,
 `test_saved.py`, `test_regressions.py`, `test_integration.py` and `test_fileops.py`
 (the last four touch real filesystems in temp dirs; `test_integration.py` also

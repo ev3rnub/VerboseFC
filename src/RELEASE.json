@@ -1,0 +1,5 @@
+{
+  "version": "2026-12-01",
+  "fingerprint": "5af60efdf834386a",
+  "notes": "update-check v1: the app can now notice a stale copy (fingerprint + marker)."
+}

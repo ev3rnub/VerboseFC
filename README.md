@@ -20,6 +20,7 @@ NOTE: This app was developed using a local Qwen3.8-Flash-Next-8bit on a MacBook 
 - **Filename collisions view** — same name, different content
 - Directory tree view, CSV report download
 - **Open** / **Reveal in Finder / Explorer** for any file (cross-platform)
+- **Update check** (sidebar) — at start-up the app compares its own program files against the published release on GitHub and says so in plain words when this copy differs (an update with fixes is available). One tiny marker file is fetched, once per start, on a background thread; nothing about your files ever leaves the machine, and the check stays silent while offline
 
 **Storage dashboard tab** (two sub-tabs)
 - *Overview*: total size, file count, largest file, most common type;

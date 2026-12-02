@@ -22,6 +22,7 @@ from search_engine import SearchEngine, create_search_engine
 from scan_runner import ScanController, get_human_size
 from file_actions import (open_path, reveal_path, move_to_trash, backup_move,
                         duplicate_mover_targets, move_files_out, picker_options)
+from update_check import start_update_check, snapshot_update_check
 from watcher import FolderWatcher
 from watch_indexer import WatchIndexLoop
 from saved_searches import SavedSearchStore
@@ -309,6 +310,39 @@ def main():
         if scan_running:
             st.caption("A scan is already running — use Pause / Cancel. Starting "
                        "another would orphan the first one.")
+
+        st.divider()
+        st.subheader("🔄 Update check")
+        update_check_on = st.checkbox(
+            "Check GitHub for a newer release", value=True, key="update_check_on",
+            help="Compares this copy's program files with the published "
+                 "VerboseFC release. Only one tiny release marker is fetched "
+                 "from GitHub, once per start-up — no file information ever "
+                 "leaves this machine. A warning appears when your copy "
+                 "differs from the release, which usually means fixes await.")
+        if update_check_on:
+            # Daemon thread, started at most once per process start; the
+            # ScriptRunner only polls a snapshot (same shape as the scan
+            # progress loop). While pending, bounded sleep+rerun keeps the
+            # wait under ~4 s even on a network that never answers.
+            start_update_check()
+            _uc = snapshot_update_check()
+            if _uc["state"] == "pending":
+                st.caption("🔄 Checking for a newer release…")
+                st.session_state.setdefault("_uc", {"loops": 0})
+                st.session_state["_uc"]["loops"] += 1
+                if st.session_state["_uc"]["loops"] < 20:
+                    time.sleep(0.4)
+                    st.rerun()
+            elif _uc["state"] == "done" and _uc["result"]:
+                _uc_r = _uc["result"]
+                if _uc_r["status"] == "differs":
+                    st.warning(_uc_r["message"])
+                elif _uc_r["status"] == "same":
+                    st.caption("✅ Up to date — this copy matches the "
+                               f"published release (v{_uc_r['version']}).")
+                else:
+                    st.caption("ℹ️ " + _uc_r["message"])
 
     # --- Database / services ---
     if persistent_index:

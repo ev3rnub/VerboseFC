@@ -25,6 +25,7 @@ src/
 ├── enhanced_features.py  # SearchHistory
 ├── ux_enhancements.py    # SearchSuggestions, SearchFeedback
 ├── db_stats.py           # collect_db_stats for the Database tab
+├── update_check.py       # release-freshness check: src fingerprint + published-marker fetch (daemon thread)
 └── test_*.py             # plain-script test suites (see 06-testing-dev.md)
 ```
 
