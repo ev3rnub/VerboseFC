@@ -59,7 +59,7 @@ path — created/modified/deleted/moved, skip-unchanged rule, debounce re-arm �
 and burst path — scan-active deferral, queue overflow/drain, alert-only
 folder). `bash run_tests.sh` runs every file with one command.
 
-Since the update-check feature the count is **fourteen**: `test_update_check.py`
+The count is now **fourteen**: `test_update_check.py`
 covers `update_check.py` (fingerprint reaction, marker fetch from path/URL/
 timeout, `check_update` statuses, the once-per-process daemon-thread state);
 `test_update_apply.py` covers `update_apply.py` (safe-extract guards — traversal,
